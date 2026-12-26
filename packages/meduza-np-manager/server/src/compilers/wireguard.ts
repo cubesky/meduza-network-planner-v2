@@ -18,7 +18,7 @@ export function compileWireGuard(_nodeId: string, service: Record<string, unknow
   for (const inst of out.instances ?? []) {
     if (inst.enabled === false) continue;
     if (inst.privateKeyRef) {
-      const own = ctx.secrets.publicValue(inst.privateKeyRef);
+      const own = ctx.secrets.publicKey(inst.privateKeyRef)?.publicValue;
       if (own) inst.publicKey = own;
     }
     for (const peer of inst.peers ?? []) delete peer.bgp;

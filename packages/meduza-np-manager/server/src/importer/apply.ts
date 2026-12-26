@@ -79,7 +79,7 @@ export function previewImport(s: Services, exportJson: unknown, opts: ImportOpti
   // the result of staging: what it stores counts as present, the keys it requests as pending on their nodes
   const assume: AssumedSecrets = {
     present: new Map(importSecrets(s, r, opts).map(({ need, value, publicValue }) => [need.id, { kind: need.kind, value, publicValue, nodeScope: need.node ? [need.node] : ["*"] }])),
-    pending: new Set(requestedKeys(s, r, opts).map((k) => k.secretId)),
+    pending: new Map(requestedKeys(s, r, opts).map((k) => [k.secretId, k.keyKind])),
   };
   return {
     ...r,

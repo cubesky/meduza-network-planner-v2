@@ -7,8 +7,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use meduza_np_protocol::config::SecretValue;
-use meduza_np_protocol::ids::validate_stable_id;
 use meduza_np_runtime::fsutil;
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +23,11 @@ pub struct KeyStore {
 }
 
 fn valid_id(id: &str) -> bool {
-    // Secret ids may contain '.', which stable ids do not; keep the same safe charset otherwise.
-    !id.is_empty() && id.len() <= 96 && validate_stable_id(&id.replace('.', "-")).is_ok()
+    // Secret ids are up to 96 bytes (a node id alone can already be 63 bytes).
+    !id.is_empty()
+        && id.len() <= 96
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 impl KeyStore {
@@ -45,13 +46,19 @@ impl KeyStore {
         fsutil::read_json(&self.path(id)?, 64 * 1024)
     }
 
-    pub fn as_secret(&self, id: &str) -> Option<SecretValue> {
-        self.get(id).ok().flatten().map(|k| SecretValue { kind: k.kind, value: k.value })
-    }
-
     pub fn put(&self, id: &str, key: &StoredKey) -> io::Result<()> {
         fsutil::ensure_dir(&self.dir, 0o700)?;
         fsutil::write_json_atomic(&self.path(id)?, key, 0o600)
+    }
+
+    /// A delayed or retried deletion must never unlink a replacement under the same ID.
+    pub fn remove_if_matches(&self, id: &str, kind: &str, public: &str) -> io::Result<()> {
+        let Some(key) = self.get(id)? else { return Ok(()) };
+        if public.is_empty() || key.kind != kind || key.public_value.as_deref() != Some(public) {
+            return Err(io::Error::other("stored key differs from the requested key"));
+        }
+        std::fs::remove_file(self.path(id)?)?;
+        fsutil::sync_dir(&self.dir)
     }
 
     /// Generates a key of `kind` locally and returns its public value. Existing keys are only replaced with
@@ -59,9 +66,13 @@ impl KeyStore {
     pub fn generate(&self, id: &str, kind: &str, replace: bool) -> io::Result<String> {
         if !replace {
             if let Some(existing) = self.get(id)? {
-                if existing.kind == kind {
-                    return existing.public_value.ok_or_else(|| io::Error::other("stored key has no public value"));
+                if existing.kind != kind {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "key has another kind. Confirm replacement to change format.",
+                    ));
                 }
+                return existing.public_value.ok_or_else(|| io::Error::other("stored key has no public value"));
             }
         }
         let key = match kind {
@@ -106,5 +117,26 @@ mod tests {
         assert_ne!(ks.generate("wg-uplink", "wireguard-private-key", true).unwrap(), public);
         assert!(ks.path("../etc/passwd").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reused_id_requires_explicit_replacement_and_deletion_checks_the_public_half() {
+        let dir = std::env::temp_dir().join(format!("mnp-key-rotation-{}", std::process::id()));
+        let ks = KeyStore::new(&dir);
+        let id = format!("tinc-{}-tinc-privatekey", "a".repeat(63));
+        let rsa = "tinc-rsa-private";
+        let ed = "tinc-ed25519-private";
+        ks.put(&id, &StoredKey { kind: ed.into(), value: "old".into(), public_value: Some("old-public".into()) }).unwrap();
+        assert_eq!(ks.generate(&id, rsa, false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(ks.generate(&id, rsa, true).unwrap_err().kind(), io::ErrorKind::Unsupported, "delegate to the plugin");
+        ks.put(&id, &StoredKey { kind: rsa.into(), value: "new".into(), public_value: Some("new-public".into()) }).unwrap();
+        assert!(ks.remove_if_matches(&id, ed, "old-public").is_err());
+        assert!(ks.remove_if_matches(&id, rsa, "old-public").is_err());
+        assert_eq!(ks.get(&id).unwrap().unwrap().value, "new");
+        assert!(ks.remove_if_matches("../etc/passwd", rsa, "new-public").is_err());
+        ks.remove_if_matches(&id, rsa, "new-public").unwrap();
+        ks.remove_if_matches(&id, rsa, "new-public").unwrap();
+        assert!(ks.get(&id).unwrap().is_none());
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

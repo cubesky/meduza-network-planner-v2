@@ -748,12 +748,14 @@ dependencies = [
 name = "meduza-np-tinc"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ipnet",
  "meduza-np-plugin-sdk",
  "meduza-np-protocol",
  "schemars",
  "serde",
  "serde_json",
+ "spki",
 ]
 
 [[package]]

@@ -22,6 +22,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod rsa;
+pub use rsa::rsa_public;
+
 pub const SLOT: &str = "tinc.binary";
 
 /// Internal view of `services.tinc`: the mesh as (at most) one instance.
@@ -67,6 +70,32 @@ pub enum KeyFormat {
     Rsa,
     /// tinc 1.1 (`Ed25519PrivateKeyFile`, `Ed25519PublicKey`).
     Ed25519,
+}
+
+impl KeyFormat {
+    pub fn valid_public(self, value: &str) -> bool {
+        let base64 = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/');
+        match self {
+            Self::Rsa => {
+                let mut lines = value.trim().lines();
+                lines.next() == Some("-----BEGIN RSA PUBLIC KEY-----")
+                    && lines.next_back() == Some("-----END RSA PUBLIC KEY-----")
+                    && lines.clone().next().is_some()
+                    && lines.all(|line| {
+                        let body = line.trim_end_matches('=');
+                        !body.is_empty() && line.len() - body.len() <= 2 && body.bytes().all(base64)
+                    })
+            }
+            Self::Ed25519 => value.len() == 43 && value.bytes().all(base64),
+        }
+    }
+
+    pub fn valid_private(self, value: &str) -> bool {
+        match self {
+            Self::Rsa => value.contains("-----BEGIN RSA PRIVATE KEY-----") || value.contains("-----BEGIN PRIVATE KEY-----"),
+            Self::Ed25519 => value.contains("-----BEGIN ED25519 PRIVATE KEY-----"),
+        }
+    }
 }
 
 /// This node's member settings of the mesh — the whole of `services.tinc`.
@@ -205,12 +234,11 @@ pub fn tinc_address(a: &str) -> String {
 }
 
 pub fn load(req: &PluginRequest) -> Result<TincConfig, PluginError> {
-    let Some(raw) = req.service::<Value>("tinc")? else { return Ok(TincConfig::default()) };
-    if raw.get("instances").is_some() {
-        let l: LegacyConfig = req.service("tinc")?.expect("present");
+    if req.config.services.get("tinc").is_some_and(|raw| raw.get("instances").is_some()) {
+        let Some(l) = req.active_service::<LegacyConfig>("tinc")? else { return Ok(TincConfig::default()) };
         return Ok(TincConfig { enabled: l.enabled, instances: l.instances, legacy: true });
     }
-    let mesh: Network = req.service("tinc")?.expect("present");
+    let Some(mesh) = req.active_service::<Network>("tinc")? else { return Ok(TincConfig::default()) };
     Ok(TincConfig { enabled: mesh.enabled, instances: vec![mesh], legacy: false })
 }
 
@@ -231,15 +259,17 @@ pub fn validate(cfg: &TincConfig, req: &PluginRequest) -> Vec<ValidationError> {
             match req.config.secrets.get(&n.private_key_ref) {
                 None => v.error(format!("{b}/privateKeyRef"), format!("secret {} was not delivered to this node", n.private_key_ref)),
                 Some(s) => {
-                    let ok = match n.key_format {
-                        KeyFormat::Rsa => {
-                            s.value.contains("-----BEGIN RSA PRIVATE KEY-----") || s.value.contains("-----BEGIN PRIVATE KEY-----")
-                        }
-                        KeyFormat::Ed25519 => s.value.contains("-----BEGIN ED25519 PRIVATE KEY-----"),
-                    };
+                    let ok = n.key_format.valid_private(&s.value);
                     v.check(ok, format!("{b}/privateKeyRef"), format!("secret is not a {:?} private key in tinc format", n.key_format));
                 }
             }
+        }
+        if let Some(key) = &n.public_key {
+            v.check(
+                n.key_format.valid_public(key),
+                format!("{b}/publicKey"),
+                format!("local public key does not match keyFormat {:?}", n.key_format),
+            );
         }
         if let Some(a) = n.address {
             let fam_ok = match n.address_family {
@@ -263,13 +293,12 @@ pub fn validate(cfg: &TincConfig, req: &PluginRequest) -> Vec<ValidationError> {
             let hb = format!("{b}/hosts/{j}");
             v.check(valid_tinc_name(&h.name), format!("{hb}/name"), "invalid tinc name");
             v.check(names.insert(h.name.clone()), format!("{hb}/name"), format!("name {} collides with another member", h.name));
-            let key_ok = match n.key_format {
-                KeyFormat::Rsa => h.public_key.contains("-----BEGIN RSA PUBLIC KEY-----"),
-                KeyFormat::Ed25519 => {
-                    !h.public_key.is_empty() && h.public_key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
-                }
-            };
-            v.check(key_ok, format!("{hb}/publicKey"), "public key format does not match keyFormat");
+            let peer = h.node.as_deref().unwrap_or(&h.name);
+            v.check(
+                n.key_format.valid_public(&h.public_key),
+                format!("{hb}/publicKey"),
+                format!("public key of Tinc member {peer} does not match keyFormat {:?}. Use matching keys across the mesh.", n.key_format),
+            );
             v.check(!h.public_key.contains("PRIVATE"), format!("{hb}/publicKey"), "a private key must never be distributed to other nodes");
             for (k, a) in h.addresses.iter().enumerate() {
                 v.check(valid_address(&tinc_address(a)), format!("{hb}/addresses/{k}"), "host or host:port expected");
@@ -307,6 +336,12 @@ fn host_file(name_subnets: &[IpNet], addresses: &[String], port: Option<u16>, pu
             out.push('\n');
             out.push_str(public_key.trim());
             out.push('\n');
+            // Some 1.0 providers use PEM_read_PUBKEY and only read SubjectPublicKeyInfo.
+            // Older tinc builds expect PKCS#1. Both blocks encode the very same key.
+            if let Some(spki) = rsa::subject_public_key_info(public_key) {
+                out.push_str(&spki);
+                out.push('\n');
+            }
         }
         KeyFormat::Ed25519 => out.push_str(&format!("Ed25519PublicKey = {}\n", public_key.trim())),
     }
@@ -582,6 +617,58 @@ mod tests {
         flat.config.services.get_mut("tinc").unwrap()["publicAddresses"] = json!(["not a host!"]);
         let errs = validate(&load(&flat).unwrap(), &flat);
         assert!(errs.iter().any(|e| e.path == "/publicAddresses/0"), "{errs:?}");
+    }
+
+    #[test]
+    fn ed25519_uses_the_tinc_key_files_and_rejects_mismatched_members_by_name() {
+        let mut r = req();
+        let own = "A".repeat(41) + "+/";
+        let peer = "B".repeat(43);
+        let private = "-----BEGIN ED25519 PRIVATE KEY-----\nexample\n-----END ED25519 PRIVATE KEY-----";
+        let mut mesh = r.config.services["tinc"]["instances"][0].clone();
+        mesh["keyFormat"] = json!("ed25519");
+        mesh["publicKey"] = json!(own);
+        mesh["hosts"][0]["publicKey"] = json!(peer);
+        mesh["hosts"][0]["node"] = json!("gw-b");
+        r.config.services.insert("tinc".into(), mesh);
+        let local = r.config.secrets.get_mut("tinc-local").unwrap();
+        local.kind = "tinc-ed25519-private".into();
+        local.value = private.into();
+        let cfg = load(&r).unwrap();
+        assert!(validate(&cfg, &r).is_empty());
+        let p = &plan(&cfg, &r).unwrap()[0];
+        assert!(p.files[0].content.contains("Ed25519PrivateKeyFile = "));
+        assert!(p.files[1].path.ends_with("/ed25519_key.priv"));
+        assert_eq!(p.files[1].mode, "0600");
+        assert!(p.files[1].sensitive);
+        assert!(p.files.iter().filter(|f| !f.sensitive).all(|f| !f.content.contains("PRIVATE")));
+        let host = p.files.iter().find(|f| f.path.ends_with("/hosts/gwB")).unwrap();
+        assert!(host.content.contains(&format!("Ed25519PublicKey = {peer}\n")));
+        assert!(!host.content.contains("RSA"));
+        let mut bad = cfg.clone();
+        bad.instances[0].hosts[0].public_key = RSA_PUB_B.to_string();
+        bad.instances[0].public_key = Some("bad".into());
+        let errors = validate(&bad, &r);
+        assert!(errors.iter().any(|e| e.path == "/publicKey"));
+        assert!(errors.iter().any(|e| e.path == "/hosts/0/publicKey" && e.message.contains("gw-b")));
+        assert!(!KeyFormat::Ed25519.valid_public(&(peer + "=")));
+        assert!(!KeyFormat::Rsa.valid_public(&own));
+        assert!(!KeyFormat::Rsa.valid_public(&format!("{RSA_PUB_A}\nAddress = unsafe")));
+    }
+
+    #[test]
+    fn disabled_members_are_not_validated_or_planned_even_with_incomplete_keys() {
+        for disabled in [
+            json!({"enabled": false, "hosts":[{"publicKey": "wrong"}]}),
+            json!({"instances": [{"enabled":false, "keyFormat": "ed25519", "hosts":[{"publicKey":RSA_PUB_A}]}]}),
+        ] {
+            let mut r = req();
+            r.config.services.insert("tinc".into(), disabled);
+            r.config.secrets.clear();
+            let cfg = load(&r).unwrap();
+            assert!(validate(&cfg, &r).is_empty());
+            assert!(plan(&cfg, &r).unwrap().is_empty());
+        }
     }
 
     #[test]

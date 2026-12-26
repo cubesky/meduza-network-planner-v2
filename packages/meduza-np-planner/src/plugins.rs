@@ -94,9 +94,17 @@ impl PluginRunner {
             let status = child.wait().await?;
             Ok::<_, std::io::Error>((status, out?, err.unwrap_or_default()))
         };
-        let (status, out, err) = match tokio::time::timeout(self.timeout, io).await {
+        // Allow the Tinc generator to reap its child and remove the private scratch files on slower
+        // devices. Its own limit is 105 s and the surrounding manager job is bounded at 120 s.
+        let timeout =
+            if req.operation == "action" && req.params["action"] == "generate-keypair" && req.params["keyKind"] == "tinc-rsa-private" {
+                Duration::from_secs(110)
+            } else {
+                self.timeout
+            };
+        let (status, out, err) = match tokio::time::timeout(timeout, io).await {
             Ok(r) => r.map_err(|e| PluginCallError::BadResponse(e.to_string()))?,
-            Err(_) => return Err(PluginCallError::Timeout(self.timeout)),
+            Err(_) => return Err(PluginCallError::Timeout(timeout)),
         };
         if !err.is_empty() {
             for line in String::from_utf8_lossy(&err).lines().take(20) {

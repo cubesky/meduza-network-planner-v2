@@ -5,13 +5,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startManager, REPO_ROOT } from "./helpers.js";
 
 const EXE = process.platform === "win32" ? ".exe" : "";
-const planner = join(REPO_ROOT, "target", "debug", `meduza-np-planner${EXE}`);
+const planner = join(process.env.CARGO_TARGET_DIR || join(REPO_ROOT, "target"), "debug", `meduza-np-planner${EXE}`);
 
 async function until<T>(what: string, fn: () => T | undefined | null | false, timeoutMs = 60_000): Promise<T> {
   const start = Date.now();
@@ -82,6 +82,20 @@ test("planner enrolls, syncs over the push channel, applies and reports", { time
     // A second publish for the node arrives through the push notification as well.
     const pub2 = s.config.publish({ schemaVersion: 1, nodes: { "gw-e2e": { networks: { lan: ["10.42.20.0/24"] } } } }, "test");
     await until("second applied ACK", () => s.nodes.syncState("gw-e2e")?.applied_revision === pub2.revision, 30_000);
+
+    // The key must be removable even after the Tinc package and settings are no longer present.
+    const id = "idle-tinc";
+    const kind = "tinc-ed25519-private";
+    const publicValue = "A".repeat(43);
+    const file = join(root, "etc", "keys", id + ".json");
+    mkdirSync(join(root, "etc", "keys"), { recursive: true });
+    writeFileSync(file, JSON.stringify({ kind, publicValue, value: "local-only" }), { mode: 0o600 });
+    s.secrets.putNodeHeld({ id, kind, publicValue, node: "gw-e2e" });
+    const deletion = s.nodeKeys.remove(id, "test");
+    assert.ok(deletion.pending);
+    await until("key deletion result", () => !s.secrets.meta(id), 30_000);
+    assert.equal(existsSync(file), false);
+    assert.equal(s.nodes.jobs("gw-e2e").find((job) => job.id === deletion.jobId)?.status, "succeeded");
   } catch (e) {
     console.error(logs.join(""));
     throw e;

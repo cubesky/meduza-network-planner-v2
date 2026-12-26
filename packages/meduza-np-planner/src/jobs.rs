@@ -94,11 +94,36 @@ async fn execute(p: &Arc<Planner>, job: &Job) -> Result<Value, (String, String)>
             }
             Ok(json!({"instance": instance}))
         }
+        "delete-key" => {
+            let param = |name: &str| {
+                job.params
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| err("invalid-params", format!("{name} required")))
+            };
+            p.delete_unused_key(param("secretId")?, param("keyKind")?, param("publicKey")?)
+                .await
+                .map_err(|e| err("key-delete-failed", e))?;
+            Ok(json!({"deleted": true}))
+        }
         "generate-keypair" => {
             let secret_id =
                 job.params.get("secretId").and_then(Value::as_str).ok_or_else(|| err("invalid-params", "secretId required".into()))?;
             let kind = job.params.get("keyKind").and_then(Value::as_str).ok_or_else(|| err("invalid-params", "keyKind required".into()))?;
             let replace = job.params.get("replace").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(expected) = job.params.get("expectedPublicKey").and_then(Value::as_str) {
+                if let Some(key) = p.engine.keystore.get(secret_id).map_err(|e| err("keystore", e.to_string()))? {
+                    // Redelivery after a lost result must not rotate the newly generated key a second time.
+                    if key.kind == kind {
+                        let public = key.public_value.ok_or_else(|| err("keystore", "stored key has no public value".into()))?;
+                        return Ok(json!({"publicKey": public}));
+                    }
+                    if key.public_value.as_deref() != Some(expected) {
+                        return Err(err("keystore", "stored key differs from the requested key".into()));
+                    }
+                }
+            }
             let result = match p.engine.keystore.generate(secret_id, kind, replace) {
                 Ok(public) => Ok(json!({"publicKey": public})),
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => run_action(p, job, "generate-keypair").await,
@@ -111,6 +136,9 @@ async fn execute(p: &Arc<Planner>, job: &Job) -> Result<Value, (String, String)>
         }
         "run-action" => {
             let action = job.params.get("action").and_then(Value::as_str).unwrap_or_default().to_string();
+            if action == "generate-keypair" {
+                return Err(err("invalid-params", "use a generate-keypair job".into()));
+            }
             run_action(p, job, &action).await
         }
         // the redacted support bundle; bounded below the manager's job result limit
@@ -169,15 +197,18 @@ async fn run_action(p: &Arc<Planner>, job: &Job, action: &str) -> Result<Value, 
         p.rescan().await;
     }
     // Plugin-generated private keys are stored locally; only the public part goes back to the manager.
-    if let (Some(secret_id), Some(private)) =
-        (job.params.get("secretId").and_then(Value::as_str), result.get("privateKey").and_then(Value::as_str))
-    {
-        let kind = job.params.get("keyKind").and_then(Value::as_str).unwrap_or("text");
-        let public = result.get("publicKey").and_then(Value::as_str).map(str::to_string);
-        p.engine
-            .keystore
-            .put(secret_id, &crate::keystore::StoredKey { kind: kind.into(), value: private.into(), public_value: public.clone() })
-            .map_err(|e| err("keystore", e.to_string()))?;
+    if action == "generate-keypair" {
+        let field = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let (Some(secret_id), Some(kind), Some(private), Some(public)) = (
+            field(job.params.get("secretId")),
+            field(job.params.get("keyKind")),
+            field(result.get("privateKey")),
+            field(result.get("publicKey")),
+        ) else {
+            return Err(err("keygen-failed", "plugin returned an incomplete key pair".into()));
+        };
+        let key = crate::keystore::StoredKey { kind, value: private, public_value: Some(public.clone()) };
+        p.store_generated_key(&secret_id, &key, job.params["replace"].as_bool().unwrap_or(false)).await.map_err(|e| err("keystore", e))?;
         return Ok(json!({"publicKey": public}));
     }
     Ok(result)

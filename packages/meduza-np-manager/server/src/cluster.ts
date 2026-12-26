@@ -8,6 +8,7 @@ import { canonicalDigest, canonicalJson } from "./canonical.js";
 import type { PackageCatalog } from "./packages.js";
 import { PREFIX, type CapabilitySwitch, type PackageManifest } from "./packages.js";
 import { compileService, normalizeService, type CompileContext } from "./compilers/index.js";
+import { resolveTincKeys } from "./compilers/tinc.js";
 import { connectionPolicy } from "./compilers/policy.js";
 import { anycastProblems, frrOf, routingProblems, type AnycastCatalog, type BfdTimers } from "./compilers/frr.js";
 import { mihomoProblems, type MihomoCatalog } from "./compilers/mihomo.js";
@@ -85,9 +86,8 @@ export const isError = (p: Problem): boolean => p.severity !== "warning";
 export interface SecretSource {
   /** Returns the value if `node` may receive it, `null` if the node itself holds it, or an error message. */
   resolve(ref: string, node: string): { kind: string; value: string } | null | { error: string };
-  publicValue(ref: string): string | null;
-  /** A node-held key requested but not generated yet (D28). */
-  pending?(ref: string): boolean;
+  /** Public material only. A pending generation already has a known key kind (D28). */
+  publicKey(ref: string): { kind: string; publicValue: string | null; pending: boolean } | undefined;
 }
 
 export interface NodeCapabilities {
@@ -138,14 +138,14 @@ export function emptySecretRefs(value: unknown, path = "", out: string[] = []): 
 
 /** Collects every `*Ref` string / `*Refs` array value in a service config, except inside disabled objects (the
  * plugins skip those, so a disabled tunnel imported without its key needs no secret, D58). */
-export function collectSecretRefs(value: unknown, out = new Set<string>()): Set<string> {
-  if (Array.isArray(value)) value.forEach((v) => collectSecretRefs(v, out));
+export function collectSecretRefs(value: unknown, out = new Set<string>(), includeDisabled = false): Set<string> {
+  if (Array.isArray(value)) value.forEach((v) => collectSecretRefs(v, out, includeDisabled));
   else if (value && typeof value === "object") {
-    if ((value as Record<string, unknown>).enabled === false) return out;
+    if (!includeDisabled && (value as Record<string, unknown>).enabled === false) return out;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (k.endsWith("Ref") && typeof v === "string" && v) out.add(v);
       else if (k.endsWith("Refs") && Array.isArray(v)) v.filter((x): x is string => typeof x === "string" && !!x).forEach((x) => out.add(x));
-      else collectSecretRefs(v, out);
+      else collectSecretRefs(v, out, includeDisabled);
     }
   }
   return out;
@@ -302,7 +302,8 @@ export function compileCluster(
     else if (!knownNodes.has(id)) problems.push({ path: `/nodes/${id}`, message: "node is not registered in the manager", node: id });
   }
 
-  const ctx: CompileContext = { doc, nodeIds, secrets, catalog, problems };
+  const tincKeys = resolveTincKeys(doc, nodeIds, secrets, problems);
+  const ctx: CompileContext = { doc, nodeIds, secrets, catalog, problems, tincKeys };
   const compiled: CompiledNode[] = [];
 
   for (const nodeId of nodeIds) {
@@ -328,6 +329,8 @@ export function compileCluster(
         continue;
       }
       const enabled = serviceEnabled(raw);
+      // Keep dormant settings in the document. Older Tinc plugins validate hosts even when disabled.
+      if (short === "tinc" && !enabled) continue;
       // D20: a feature may be configured before its package is on the node. The node's updater installs it (the
       // planner tells it what the configuration needs), otherwise an operator does; until then it only waits, so
       // this is a warning that never blocks publishing.

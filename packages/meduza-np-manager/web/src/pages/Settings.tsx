@@ -8,6 +8,7 @@ import { Badge, Button, Card, Checkbox, Field, ListInput, Loadable, Modal, PageH
 import { errorText, get, post } from "../api.ts";
 import { isError, problemsFor, update, useConfig, type ClusterDoc as Doc, type MihomoCatalog, type MihomoSubscription, type Problem } from "../store.ts";
 import { ProblemList } from "../ApplyBar.tsx";
+import { Keys } from "./Keys.tsx";
 import "./Settings.css";
 
 const SYNC_FIELDS = [
@@ -29,6 +30,7 @@ const TABS = [
   { id: "mihomo", label: msg("Mihomo subscriptions"), owns: (p: Problem) => p.path.startsWith("/mihomo") },
   { id: "defaults", label: msg("Node defaults"), owns: (p: Problem) => p.path.startsWith("/defaults") },
   { id: "pki", label: msg("Certificates"), owns: (_: Problem) => false },
+  { id: "keys", label: msg("Keys and secrets"), owns: (_: Problem) => false },
 ] as const;
 
 export function SettingsPage(props: { role: Role; tab?: string }) {
@@ -165,6 +167,7 @@ export function SettingsPage(props: { role: Role; tab?: string }) {
         <MihomoSubscriptions doc={doc} onChange={change} editable={editable} problems={mine} />
       </Card>}
       {tab === "pki" && <CertificateAuthority role={props.role} />}
+      {tab === "keys" && <Keys admin={props.role === "admin"} />}
     </div>
   );
 }

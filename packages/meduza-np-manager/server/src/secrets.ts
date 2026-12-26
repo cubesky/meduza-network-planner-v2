@@ -19,6 +19,26 @@ export interface SecretRecord {
   version: number;
 }
 
+export interface KeyOperation {
+  action: "generate" | "delete";
+  kind: string;
+  jobId: string | null;
+  status: string;
+  message: string | null;
+}
+
+export function deleting(op?: KeyOperation): boolean {
+  return op?.action === "delete" && (op.status === "pending" || op.status === "delivered");
+}
+
+/** A format change must never expose the old public key with the new kind. Keep the stored record
+ * intact until generation succeeds, and present the new key as pending in the meantime. */
+export function effectiveKey(meta: SecretRecord, op?: KeyOperation): SecretRecord {
+  return op?.action === "generate" && op.kind !== meta.kind ? { ...meta, kind: op.kind, publicValue: null } : meta;
+}
+
+export class SecretConflict extends Error {}
+
 /** Secret kinds; `node` holders keep the private part on the node (key generated there, §6.3). */
 export const SECRET_KINDS = [
   "wireguard-private-key",
@@ -82,7 +102,8 @@ export class SecretStore {
   /** Creates or replaces a manager-held secret. Replacing bumps the version (rotation). */
   put(input: { id: string; kind: SecretKind; value: string; publicValue?: string | null; nodeScope?: string[]; description?: string }): SecretRecord {
     if (!ID_RE.test(input.id)) throw new Error(`invalid secret id ${input.id}`);
-    const existing = this.db.get<{ version: number }>("SELECT version FROM secrets WHERE id = ?", input.id);
+    const existing = this.meta(input.id);
+    if (existing?.holder === "node") throw new SecretConflict(`key ${input.id} is held by ${existing.holderNode}. Use a different ID for a manager-held secret.`);
     const version = existing ? existing.version + 1 : 1;
     const { ciphertext, nonce } = this.seal(input.id, version, input.value);
     const now = nowIso();
@@ -138,6 +159,26 @@ export class SecretStore {
     return this.db
       .all<Record<string, unknown>>("SELECT id, kind, description, node_scope, holder, holder_node, public_value, created_at, rotated_at, version FROM secrets ORDER BY id")
       .map(toRecord);
+  }
+
+  /** Read once per preview or key list, without looking up private material. */
+  keyOperations(): Map<string, KeyOperation> {
+    const ops = new Map<string, KeyOperation>();
+    const rows = this.db.all<{ id: string; kind: string; jobId: string | null; status: string; message: string | null }>(
+      `SELECT k.secret_id AS id, k.kind, k.job_id AS jobId, COALESCE(j.status, 'waiting') AS status, j.message
+       FROM key_requests k LEFT JOIN jobs j ON j.id = k.job_id`,
+    );
+    for (const { id, ...op } of rows) ops.set(id, { ...op, action: "generate" });
+    const removals = this.db.all<{ id: string; kind: string; jobId: string; status: string; message: string | null }>(
+      `SELECT s.id, s.kind, j.id AS jobId, j.status, j.message
+       FROM jobs j JOIN secrets s ON s.id = json_extract(j.params, '$.secretId') AND s.holder_node = j.node_id
+       WHERE j.kind = 'delete-key' AND j.status != 'succeeded' AND s.version = json_extract(j.params, '$.version')
+         AND s.created_at = json_extract(j.params, '$.createdAt') ORDER BY j.rowid`,
+    );
+    for (const { id, ...op } of removals) {
+      if (ops.get(id)?.action !== "generate") ops.set(id, { ...op, action: "delete" });
+    }
+    return ops;
   }
 
   /** Decrypts a manager-held secret. Callers must have authorized the access (export / node delivery). */

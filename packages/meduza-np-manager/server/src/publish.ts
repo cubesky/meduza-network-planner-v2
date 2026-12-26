@@ -2,7 +2,7 @@
 
 import type { Db } from "./db.js";
 import { nowIso } from "./db.js";
-import type { SecretStore } from "./secrets.js";
+import { deleting, effectiveKey, type SecretStore } from "./secrets.js";
 import type { PackageCatalog } from "./packages.js";
 import type { Audit } from "./audit.js";
 import { randomId } from "./audit.js";
@@ -26,7 +26,7 @@ import { redactedDiff, type DiffEntry } from "./diff.js";
  * it, so the values it would store count as present and the node keys it would request as pending. */
 export interface AssumedSecrets {
   present: Map<string, { kind: string; value: string; publicValue: string | null; nodeScope: string[] }>;
-  pending: Set<string>;
+  pending: Map<string, string>;
 }
 
 /** Three-way merge of staged changes (`mine`, made on `base`) onto `theirs`, per node and per cluster section. */
@@ -196,8 +196,10 @@ export class ConfigService {
   };
 
   private secretSource(assume?: AssumedSecrets): SecretSource {
+    const operations = this.secrets.keyOperations();
     return {
       resolve: (ref, node) => {
+        if (deleting(operations.get(ref))) return { error: "deletion is pending on the node" };
         const meta = this.secrets.meta(ref);
         if (!meta) {
           if (assume?.pending.has(ref)) return null; // the node generates it (D28)
@@ -210,10 +212,16 @@ export class ConfigService {
         if (!meta.nodeScope.includes(node) && !meta.nodeScope.includes("*")) return { error: `not shared with ${node}` };
         return { kind: meta.kind, value: this.secrets.reveal(ref) };
       },
-      publicValue: (ref) => this.secrets.meta(ref)?.publicValue ?? assume?.present.get(ref)?.publicValue ?? null,
-      pending: (ref) => {
-        const meta = this.secrets.meta(ref);
-        return (!!meta && meta.holder === "node" && !meta.publicValue) || (!meta && !!assume?.pending.has(ref));
+      publicKey: (ref) => {
+        const op = operations.get(ref);
+        if (deleting(op)) return undefined;
+        const stored = this.secrets.meta(ref);
+        const meta = stored && effectiveKey(stored, op);
+        if (meta) return { kind: meta.kind, publicValue: meta.publicValue, pending: meta.holder === "node" && !meta.publicValue };
+        const existing = assume?.present.get(ref);
+        if (existing) return { kind: existing.kind, publicValue: existing.publicValue, pending: false };
+        const kind = assume?.pending.get(ref);
+        return kind ? { kind, publicValue: null, pending: true } : undefined;
       },
     };
   }

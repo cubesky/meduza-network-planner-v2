@@ -7,6 +7,7 @@ import type { Audit } from "./audit.js";
 import { randomId, randomToken } from "./audit.js";
 import type { ConfigService } from "./publish.js";
 import { revisionNumber } from "./cluster.js";
+import { tincKeyFormat, validTincPublicKey } from "./keys.js";
 
 export const MANAGER_API = { min: 1, max: 1 };
 const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -366,7 +367,10 @@ export class NodeService {
     this.db.run("UPDATE jobs SET status = 'expired', finished_at = ? WHERE node_id = ? AND status IN ('pending','delivered') AND expires_at < ?", now, nodeId, now);
     const rows = this.db.all<{ id: string; kind: string; package: string | null; instance: string | null; params: string; expires_at: string }>(
       "SELECT id, kind, package, instance, params, expires_at FROM jobs WHERE node_id = ? AND status IN ('pending','delivered') ORDER BY created_at LIMIT 20", nodeId);
-    this.db.run("UPDATE jobs SET status = 'delivered', delivered_at = COALESCE(delivered_at, ?) WHERE node_id = ? AND status = 'pending'", now, nodeId);
+    if (rows.length) this.db.run(
+      `UPDATE jobs SET status = 'delivered', delivered_at = COALESCE(delivered_at, ?) WHERE status = 'pending' AND id IN (${rows.map(() => "?").join(",")})`,
+      now, ...rows.map((r) => r.id),
+    );
     return rows.map((r) => ({
       jobId: r.id, kind: r.kind, ...(r.package ? { package: r.package } : {}), ...(r.instance ? { instance: r.instance } : {}),
       params: JSON.parse(r.params) as unknown, expiresAt: r.expires_at,
@@ -377,6 +381,22 @@ export class NodeService {
     const job = this.db.get<Record<string, unknown>>("SELECT * FROM jobs WHERE id = ? AND node_id = ?", jobId, nodeId);
     if (!job) throw new NodeApiError(404, "not-found", "job not found");
     if (["succeeded", "failed", "expired", "cancelled"].includes(String(job.status))) return { duplicate: true, job };
+    if (job.kind === "generate-keypair") {
+      // Validate *before* storing the result. Never persist arbitrary key material or a private half in jobs.
+      const { keyKind } = JSON.parse(String(job.params));
+      const format = tincKeyFormat(keyKind);
+      const key = (body.result as { publicKey?: unknown } | undefined)?.publicKey;
+      if (!body.ok) body = { ...body, result: undefined };
+      else if (typeof key !== "string" || !key || key.length > 16_384 || key.includes("PRIVATE") || (format && !validTincPublicKey(key, format))) {
+        body = { ok: false, errorCode: "invalid-public-key", message: `node returned an invalid public key for ${keyKind}` };
+      } else body = { ok: true, result: { publicKey: key } };
+    }
+    if (job.kind === "delete-key") {
+      if (!body.ok) body = { ...body, result: undefined };
+      else if ((body.result as { deleted?: boolean } | undefined)?.deleted !== true) {
+        body = { ok: false, errorCode: "deletion-unconfirmed", message: "node did not confirm key deletion" };
+      } else body = { ok: true, result: { deleted: true } };
+    }
     this.db.run("UPDATE jobs SET status = ?, finished_at = ?, result = ?, error_code = ?, message = ? WHERE id = ?",
       body.ok ? "succeeded" : "failed", nowIso(), boundedResult(body.result), body.errorCode ?? null, (body.message ?? "").slice(0, 2000) || null, jobId);
     return { duplicate: false, job: this.db.get<Record<string, unknown>>("SELECT * FROM jobs WHERE id = ?", jobId)! };

@@ -8,6 +8,8 @@ export interface CompileContext {
   doc: ClusterDocument;
   nodeIds: string[];
   secrets: SecretSource;
+  /** Validated public keys by mesh member. Null means requested but still pending. */
+  tincKeys: ReadonlyMap<string, string | null>;
   catalog: PackageCatalog;
   problems: Problem[];
 }

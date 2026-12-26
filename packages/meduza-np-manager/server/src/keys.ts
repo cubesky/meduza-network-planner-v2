@@ -3,6 +3,23 @@
 
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 
+export type TincKeyFormat = "rsa" | "ed25519";
+
+export function tincKeyFormat(kind: string): TincKeyFormat | undefined {
+  if (kind === "tinc-rsa-private") return "rsa";
+  if (kind === "tinc-ed25519-private") return "ed25519";
+  return undefined;
+}
+
+/** Tinc writes a PKCS#1 public block or a single unpadded 32-byte Ed25519 key, never host directives. */
+export function validTincPublicKey(value: unknown, format: TincKeyFormat): value is string {
+  if (typeof value !== "string" || value.includes("PRIVATE")) return false;
+  if (format === "ed25519") return /^[A-Za-z0-9+/]{43}$/.test(value);
+  const lines = value.trim().split(/\r?\n/);
+  return lines.length >= 3 && lines[0] === "-----BEGIN RSA PUBLIC KEY-----" && lines.at(-1) === "-----END RSA PUBLIC KEY-----"
+    && lines.slice(1, -1).every((line) => /^[A-Za-z0-9+/]+={0,2}$/.test(line));
+}
+
 const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
 
 export interface WireGuardKeyPair {

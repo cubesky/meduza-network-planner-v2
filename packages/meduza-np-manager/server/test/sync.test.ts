@@ -5,6 +5,7 @@ import { adminHeaders, startManager, NodeIdentity } from "./helpers.js";
 import { sessionSigningInput } from "../src/nodes.js";
 import { canonicalDigest, canonicalJson } from "../src/canonical.js";
 import { overview } from "../src/views.js";
+import { ValidationFailed } from "../src/publish.js";
 
 async function enrolledNode(ctx: Awaited<ReturnType<typeof startManager>>, nodeId: string, behavior: "static" | "roaming" = "static") {
   const { app, s } = ctx;
@@ -378,6 +379,218 @@ test("Tinc mesh members receive each other's public material with node-held keys
   const alone = s.config.preview({ ...doc, nodes: { "gw-b": { behavior: "roaming" as const, services: inst("gw-b", "10.42.1.2/24") } } });
   assert.ok(alone.problems.some((p) => p.node === "gw-b" && /no member with publicAddresses/.test(p.message)), JSON.stringify(alone.problems));
   await app.close();
+});
+
+test("Tinc blocks a mixed mesh before generation or publication and allows an all-Ed25519 mesh", async (t) => {
+  const { app, s } = await startManager();
+  t.after(() => app.close());
+  const rsa = "-----BEGIN RSA PUBLIC KEY-----\nMEgCQQA\n-----END RSA PUBLIC KEY-----";
+  const ed = "A".repeat(41) + "+/";
+  for (const node of ["a", "b", "c"]) {
+    s.nodes.createNode({ id: node }, "test");
+    s.secrets.putNodeHeld({ id: node, kind: "tinc-rsa-private", node, publicValue: rsa });
+  }
+  const member = (id: string, fields: Record<string, unknown> = {}) => ({ services: { tinc: { privateKeyRef: id, publicAddresses: [id + ".test"], ...fields } } });
+  const doc = { schemaVersion: 1, nodes: { a: member("a"), b: member("b"), c: member("c", { keyFormat: "rsa" }) } };
+  const first = s.config.publish(doc, "test");
+  const updates: string[] = [];
+  s.config.onConfigAvailable((node) => updates.push(node));
+  const errors = () => s.config.preview(doc).problems.filter((p) => !p.severity);
+  s.secrets.putPending({ id: "new", kind: "tinc-ed25519-private", node: "c" });
+  doc.nodes.c = member("new", { keyFormat: "ed25519" });
+  assert.deepEqual(errors().map((p) => p.path), ["/nodes/c/services/tinc/keyFormat"]);
+  assert.match(errors()[0]!.message, /c uses ed25519.*a uses rsa/);
+  assert.throws(() => s.config.publish(doc, "test"), ValidationFailed);
+  s.secrets.putNodeHeld({ id: "new", kind: "tinc-ed25519-private", node: "c", publicValue: ed });
+  assert.throws(() => s.config.publish(doc, "test"), ValidationFailed);
+  doc.nodes.c = member("new"); // an old ID used with the default RSA format
+  assert.deepEqual(errors().map((p) => p.path), ["/nodes/c/services/tinc/privateKeyRef"]);
+  assert.deepEqual(updates, []);
+  for (const node of ["a", "b", "c"]) assert.equal(s.config.desired(node)!.revision, first.revision);
+
+  doc.nodes.c = member("new", { enabled: false, keyFormat: "ed25519" });
+  const disabled = s.config.publish(doc, "test");
+  assert.equal((s.config.snapshot("c", disabled.revision)!.config.services as any).tinc, undefined);
+  assert.deepEqual((s.config.snapshot("a", disabled.revision)!.config.services as any).tinc.hosts.map((h: any) => h.node), ["b"]);
+  doc.nodes.c = member("c", { hosts: [{ name: "manual", publicKey: ed }] });
+  assert.deepEqual(errors().map((p) => p.path), ["/nodes/c/services/tinc/hosts/0/publicKey"]);
+  for (const node of ["a", "b", "c"] as const) {
+    s.secrets.putNodeHeld({ id: node + "-ed", kind: "tinc-ed25519-private", node, publicValue: ed });
+    doc.nodes[node] = member(node + "-ed", { keyFormat: "ed25519" });
+  }
+  const allEd = s.config.publish(doc, "test");
+  const service = (s.config.snapshot("a", allEd.revision)!.config.services as any).tinc;
+  assert.deepEqual(service.hosts.map((h: any) => h.publicKey), [ed, ed]);
+  s.secrets.putNodeHeld({ id: "c-ed", kind: "tinc-ed25519-private", node: "c", publicValue: rsa });
+  assert.deepEqual(errors().map((p) => p.path), ["/nodes/c/services/tinc/privateKeyRef"]);
+  assert.throws(() => s.config.publish(doc, "test"), ValidationFailed);
+});
+
+test("Tinc same-ID format switch uses a confirmed replacement, never distributes the old or malformed key", async (t) => {
+  const ctx = await startManager();
+  const { app, s } = ctx;
+  t.after(() => app.close());
+  const admin = await adminHeaders(app);
+  const { auth } = await enrolledNode(ctx, "c");
+  s.nodes.createNode({ id: "a" }, "test");
+  const rsa = "-----BEGIN RSA PUBLIC KEY-----\nMEgCQQA\n-----END RSA PUBLIC KEY-----";
+  const ed = "B".repeat(43);
+  s.secrets.putNodeHeld({ id: "a", node: "a", kind: "tinc-rsa-private", publicValue: rsa });
+  s.secrets.putNodeHeld({ id: "c", node: "c", kind: "tinc-ed25519-private", publicValue: ed });
+  const request = (replace: boolean, keyKind = "tinc-rsa-private") => app.inject({ method: "POST", url: "/api/v1/nodes/c/keys", headers: admin, payload: { secretId: "c", package: "meduza-np-tinc", keyKind, replace } });
+  assert.equal((await request(false)).statusCode, 409);
+  assert.equal(s.nodes.jobs("c").length, 0);
+  assert.deepEqual((await request(true)).json(), { pending: true, jobId: null });
+  const member = (id: string) => ({ services: { tinc: { privateKeyRef: id, publicAddresses: [id + ".test"] } } });
+  const doc = { schemaVersion: 1, nodes: { a: { services: { tinc: { ...member("a").services.tinc, connectTo: ["c"] } } }, c: member("c") } };
+  const first = s.config.publish(doc, "test");
+  assert.deepEqual((s.config.snapshot("a", first.revision)!.config.services as any).tinc.hosts, []);
+  assert.deepEqual((s.config.snapshot("a", first.revision)!.config.services as any).tinc.connectTo, [], "no ConnectTo without a host");
+  assert.deepEqual(s.config.currentDocument().document.nodes.a!.services!.tinc!.connectTo, ["c"]);
+  assert.equal((s.config.snapshot("c", first.revision)!.config.services as any).tinc.publicKey, undefined);
+  assert.equal(s.secrets.meta("c")!.publicValue, ed, "stored metadata is preserved until success");
+  const pkg = [{ name: "meduza-np-tinc", provides: ["tinc.mesh", "tinc.keygen"] }];
+  await app.inject({ method: "POST", url: "/api/v1/nodes/self/reports", headers: auth, payload: report("c", "boot", 1, pkg) });
+  const job = s.nodes.jobs("c")[0]!;
+  assert.equal(JSON.parse(String(job.params)).replace, true);
+  assert.equal(JSON.parse(String(job.params)).expectedPublicKey, ed);
+  assert.equal((await request(true)).json().jobId, job.id);
+  assert.equal(s.nodes.jobs("c").length, 1);
+  const finish = (id: unknown, publicKey: string) => app.inject({ method: "POST", url: `/api/v1/nodes/self/jobs/${id}/result`, headers: auth, payload: { ok: true, result: { publicKey, privateKey: "not-for-storage" } } });
+  await finish(job.id, ed);
+  assert.equal(s.config.currentDocument().revision, first.revision);
+  assert.equal(s.nodes.jobs("c").find((j) => j.id === job.id)!.error_code, "invalid-public-key");
+  const retry = s.nodes.jobs("c").find((j) => j.status === "pending")!;
+  assert.equal((await finish(retry.id, rsa)).statusCode, 200);
+  assert.equal(JSON.stringify(s.nodes.jobs("c")).includes("not-for-storage"), false);
+  assert.equal(s.secrets.meta("c")!.kind, "tinc-rsa-private");
+  assert.equal(s.secrets.meta("c")!.version, 2);
+  const revision = s.config.desired("a")!.revision;
+  assert.notEqual(revision, first.revision);
+  assert.equal((s.config.snapshot("a", revision)!.config.services as any).tinc.hosts[0].publicKey, rsa);
+  assert.deepEqual((s.config.snapshot("a", revision)!.config.services as any).tinc.connectTo, ["c"]);
+  assert.equal((await request(true, "tinc-ed25519-private")).statusCode, 409, "an active key cannot change type under a running mesh");
+  assert.equal((await finish(job.id, ed)).json().duplicate, true);
+  assert.equal(s.secrets.meta("c")!.publicValue, rsa);
+});
+
+test("Tinc key deletion checks every current reference, waits for the holder and releases the ID only on confirmation", async (t) => {
+  const ctx = await startManager();
+  const { app, s } = ctx;
+  t.after(() => app.close());
+  const admin = await adminHeaders(app);
+  const { auth } = await enrolledNode(ctx, "c");
+  const id = "my-key";
+  const key = s.secrets.putNodeHeld({ id, node: "c", kind: "tinc-ed25519-private", publicValue: "A".repeat(43) });
+  const info = async () => (await app.inject({ method: "GET", url: "/api/v1/secrets?usage=1", headers: admin })).json().find((k: { id: string }) => k.id === id);
+  const remove = (expectedVersion = 1, expectedCreatedAt = key.createdAt) => app.inject({ method: "DELETE", url: "/api/v1/secrets/my-key", headers: admin, payload: { expectedVersion, expectedCreatedAt } });
+  const ack = async () => {
+    const { digest, revision } = s.config.desired("c")!;
+    const r = await app.inject({ method: "POST", url: "/api/v1/nodes/self/acks", headers: auth, payload: { revision, configDigest: digest, stage: "applied", bootId: "c" } });
+    assert.equal(r.statusCode, 200, r.body);
+  };
+  const doc = (enabled: boolean) => ({ schemaVersion: 1, nodes: { c: { services: { tinc: { enabled, keyFormat: "ed25519", privateKeyRef: id, publicAddresses: ["c.test"] } } } } });
+  s.config.publish(doc(true), "test");
+  await ack();
+  assert.equal((await remove()).statusCode, 409);
+  assert.deepEqual((await info()).uses, [{ source: "published", node: "c" }]);
+  s.config.publish(doc(false), "test");
+  assert.deepEqual((await info()).uses, [{ source: "published", node: "c" }, { source: "applied", node: "c" }]);
+  const request = { secretId: id, keyKind: "tinc-rsa-private", package: "meduza-np-tinc", replace: true };
+  const generate = () => app.inject({ method: "POST", url: "/api/v1/nodes/c/keys", headers: admin, payload: request });
+  assert.equal((await generate()).statusCode, 409, "waits until the node stops using the old key");
+  await ack();
+  assert.equal((await remove()).statusCode, 409, "disabled settings still reference the key");
+  const draft = s.config.createDraft("another", doc(false));
+  s.config.publish({ schemaVersion: 1, nodes: { c: {} } }, "test");
+  assert.equal((await remove()).statusCode, 409);
+  assert.deepEqual((await info()).uses, [{ source: "draft", node: "c" }]);
+  s.config.discardDraft(draft.id, "another");
+  assert.deepEqual((await info()).uses, []);
+  assert.equal((await remove(2)).statusCode, 409);
+  assert.equal((await remove(1, "stale")).statusCode, 409);
+  assert.equal((await app.inject({ method: "POST", url: "/api/v1/nodes/c/jobs", headers: admin, payload: { kind: "delete-key", params: request } })).statusCode, 400);
+  assert.equal(s.nodes.jobs("c").length, 0);
+  const first = await remove();
+  assert.equal(first.statusCode, 200, first.body);
+  assert.equal(first.json().pending, true);
+  assert.deepEqual((await remove()).json(), first.json(), "one deletion job");
+  assert.equal((await generate()).statusCode, 409, "ID reserved");
+  assert.throws(() => s.config.publish(doc(true), "test"), ValidationFailed);
+  assert.equal((await info()).operation.action, "delete");
+  const job = s.nodes.pendingJobs("c")[0]!;
+  assert.equal(job.kind, "delete-key");
+  assert.equal(job.jobId, first.json().jobId);
+  assert.deepEqual(job.params, { secretId: id, keyKind: key.kind, publicKey: key.publicValue, version: 1, createdAt: key.createdAt });
+  const finish = (jobId: string, deleted?: boolean) => app.inject({ method: "POST", url: `/api/v1/nodes/self/jobs/${jobId}/result`, headers: auth, payload: { ok: true, result: { deleted } } });
+  assert.equal((await finish(job.jobId)).statusCode, 200);
+  assert.equal((await info()).operation.status, "failed", "unsupported planner cannot accidentally acknowledge deletion");
+  assert.equal(s.secrets.meta(id)?.publicValue, key.publicValue);
+  const retry = (await remove()).json().jobId;
+  assert.notEqual(retry, job.jobId);
+  assert.equal((await finish(retry, true)).statusCode, 200);
+  assert.equal(s.secrets.meta(id), undefined);
+  assert.equal((await info()), undefined);
+  assert.deepEqual((await generate()).json(), { pending: true, jobId: null });
+  assert.equal((await finish(retry, true)).json().duplicate, true);
+  assert.equal(s.secrets.meta(id)?.kind, "tinc-rsa-private", "late confirmation cannot delete a new key");
+});
+
+test("unused secrets require recent admin confirmation and undelivered generation can be cancelled", async (t) => {
+  const ctx = await startManager();
+  const { app, s } = ctx;
+  t.after(() => app.close());
+  const admin = await adminHeaders(app);
+  const { auth } = await enrolledNode(ctx, "c");
+  const remove = (id: string) => app.inject({ method: "DELETE", url: "/api/v1/secrets/" + id, headers: admin, payload: {} });
+  const create = (secretId: string) => s.nodeKeys.request("c", { secretId, keyKind: "tinc-rsa-private", package: "meduza-np-tinc" }, "alice");
+  assert.equal(create("waiting").jobId, null);
+  assert.deepEqual((await remove("waiting")).json(), { ok: true, pending: false, jobId: null });
+  await app.inject({ method: "POST", url: "/api/v1/nodes/self/reports", headers: auth, payload: report("c", "b", 1, [{ name: "meduza-np-tinc", provides: ["tinc.keygen"] }]) });
+  assert.deepEqual(s.nodes.jobs("c"), []);
+  const queued = create("queued").jobId;
+  assert.ok(queued);
+  assert.equal((await remove("queued")).json().pending, false);
+  assert.deepEqual(s.nodes.pendingJobs("c"), []);
+  assert.deepEqual(s.nodeKeys.pending("c"), []);
+  const active = create("generating");
+  assert.equal(s.nodes.pendingJobs("c")[0]!.jobId, active.jobId);
+  assert.equal((await remove("generating")).statusCode, 409);
+  s.secrets.put({ id: "unused", kind: "text", value: "not-in-the-list" });
+  assert.equal((await app.inject({ method: "GET", url: "/api/v1/secrets?usage=1", headers: admin })).body.includes("not-in-the-list"), false);
+  assert.equal((await remove("unused")).json().pending, false);
+  assert.equal(s.secrets.meta("unused"), undefined);
+  s.secrets.put({ id: "ldap", kind: "ldap-bind-password", value: "keep" });
+  s.db.setSetting("ldap", JSON.stringify({ bindPasswordRef: "ldap" }));
+  assert.equal((await remove("ldap")).statusCode, 409, "LDAP bind credentials are referenced outside the cluster document");
+  s.secrets.put({ id: "keep", kind: "text", value: "keep" });
+  s.db.run("UPDATE accounts SET role = 'operator' WHERE username = 'alice'");
+  assert.equal((await remove("keep")).statusCode, 403);
+  s.db.run("UPDATE accounts SET role = 'admin' WHERE username = 'alice'");
+  s.db.run("UPDATE sessions SET last_uv_at = '2000-01-01T00:00:00.000Z'");
+  assert.equal((await remove("keep")).statusCode, 403);
+  assert.equal(s.secrets.reveal("keep"), "keep");
+});
+
+test("only a revoked holder allows explicit record-only cleanup of unused keys", async (t) => {
+  const ctx = await startManager();
+  const { app, s } = ctx;
+  t.after(() => app.close());
+  const admin = await adminHeaders(app);
+  await enrolledNode(ctx, "retired");
+  s.secrets.putNodeHeld({ id: "orphan", kind: "tinc-ed25519-private", node: "retired", publicValue: "A".repeat(43) });
+  const remove = (forgetRecordOnly: boolean) => app.inject({ method: "DELETE", headers: admin, url: "/api/v1/secrets/orphan", payload: { forgetRecordOnly } });
+  assert.equal((await remove(true)).statusCode, 409, "cannot bypass the holder on an active node");
+  s.nodes.revoke("retired", "alice");
+  assert.equal((await remove(false)).statusCode, 409, "requires distinct confirmation");
+  const list = (await app.inject({ method: "GET", headers: admin, url: "/api/v1/secrets?usage=1" })).json();
+  assert.equal(list.find((k: { id: string }) => k.id === "orphan").holderRevoked, true);
+  const draft = s.config.createDraft("alice", { schemaVersion: 1, nodes: { retired: { services: { tinc: { privateKeyRef: "orphan" } } } } });
+  assert.equal((await remove(true)).statusCode, 409, "still protects references");
+  s.config.discardDraft(draft.id, "alice");
+  assert.deepEqual((await remove(true)).json(), { ok: true, pending: false, jobId: null, recordOnly: true });
+  assert.equal(s.secrets.meta("orphan"), undefined);
+  assert.deepEqual(s.nodes.jobs("retired"), []);
 });
 
 test("FRR: iBGP+BFD over Tinc, eBGP over WireGuard/OpenVPN, Anycast over OSPF, roaming peers", async () => {

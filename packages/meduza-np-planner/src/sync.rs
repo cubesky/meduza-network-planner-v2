@@ -351,7 +351,44 @@ impl Planner {
         }
     }
 
-    /// Re-applies the last successful configuration (startup recovery, failed apply compensation).
+    /// The manager may have published a removal that this node could not apply. Check the last
+    /// successful configuration under the apply lock even if the plugin has since been removed.
+    fn check_key_unused(&self, id: &str, replacement: Option<&str>) -> Result<(), String> {
+        if let Some(lg) = load_last_good(&self.paths).map_err(|e| e.to_string())? {
+            let mut refs = BTreeSet::new();
+            for (name, service) in &lg.config.services {
+                // A newly applied Tinc configuration can already be waiting for the replacement (D28).
+                if name == "tinc" && crate::apply::pending_tinc_kind(service, id).is_some_and(|kind| Some(kind.as_str()) == replacement) {
+                    continue;
+                }
+                crate::apply::collect_refs(service, &mut refs);
+            }
+            if refs.contains(id) {
+                return Err(format!("key {id} is still in use by {}", lg.config.revision));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn store_generated_key(&self, id: &str, key: &crate::keystore::StoredKey, replace: bool) -> Result<(), String> {
+        let _guard = self.apply_lock.lock().await;
+        if let Some(old) = self.engine.keystore.get(id).map_err(|e| e.to_string())? {
+            if !replace {
+                return Err(format!("key {id} already exists"));
+            }
+            if old.kind != key.kind {
+                self.check_key_unused(id, Some(&key.kind))?;
+            }
+        }
+        self.engine.keystore.put(id, key).map_err(|e| e.to_string())
+    }
+
+    pub async fn delete_unused_key(&self, id: &str, kind: &str, public: &str) -> Result<(), String> {
+        let _guard = self.apply_lock.lock().await;
+        self.check_key_unused(id, None)?;
+        self.engine.keystore.remove_if_matches(id, kind, public).map_err(|e| e.to_string())
+    }
+
     /// A key generated on this node may complete a feature that waited for it (D28): the last good configuration is
     /// applied again, now with the key.
     pub async fn reapply_after_key(&self, secret_id: &str) {
@@ -362,6 +399,7 @@ impl Planner {
         self.wake.notify_one();
     }
 
+    /// Re-applies the last successful configuration (startup recovery, failed apply compensation).
     pub async fn restore_last_good(&self, registry: &Registry) {
         self.status.lock().unwrap().recovery_error = None;
         match load_last_good(&self.paths) {
@@ -775,6 +813,11 @@ impl Planner {
         } else {
             client.gate.lock().unwrap().note_channel_healthy(true, Instant::now());
         }
+        // A reconnect can miss a job notification or follow a lost result. Reconcile outstanding
+        // jobs even if the desired configuration was already applied.
+        if let Err(e) = crate::jobs::run_pending(self, client).await {
+            self.mark_error(&e);
+        }
 
         let (heartbeat, keepalive, calibration) = self.intervals();
         let start_behavior = self.status.lock().unwrap().behavior;
@@ -834,6 +877,7 @@ impl Planner {
                         Ok(()) => client.gate.lock().unwrap().note_channel_healthy(true, Instant::now()),
                         Err(e) => self.mark_error(&e),
                     }
+                    if let Err(e) = crate::jobs::run_pending(self, client).await { self.mark_error(&e) }
                     next_calibration = tokio::time::Instant::now() + self.jittered(calibration);
                 }
                 _ = self.wake.notified() => {

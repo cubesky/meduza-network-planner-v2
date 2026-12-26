@@ -4,11 +4,12 @@
 
 import { useState } from "preact/hooks";
 import { Badge, Button, Card, Checkbox, Field, ListInput, Loadable, Modal, Panel, Select, Tabs, TextInput, ToggleField, ask, msg, t, toast, useAsync } from "@meduza-np/ui-kit";
-import { DescriptorView, NestedList, childSchema, translator, type ActionRequest, type JsonSchema, type RuntimeInstance, type SecretOption, type SecretRequest, type UiDescriptor } from "@meduza-np/descriptor-renderer";
+import { DescriptorView, NestedList, childSchema, translator, type ActionRequest, type JsonSchema, type RuntimeInstance, type SecretRequest, type UiDescriptor } from "@meduza-np/descriptor-renderer";
 import { errorText, get, post } from "../api.ts";
 import { isError, nodeSpec, problemsFor, reload, setNodeSpec, useConfig, type MihomoCatalog } from "../store.ts";
 import { ProblemList } from "../ApplyBar.tsx";
 import type { NodeDetail } from "./Node.tsx";
+import { Keys, deleting, type Secret } from "./Keys.tsx";
 import { packageInstallLabel } from "@meduza-np/ui-kit/package-progress";
 
 const SYNC_FIELDS = [
@@ -26,17 +27,15 @@ interface CatalogEntry {
   configSchema: JsonSchema | null;
 }
 
-interface Secret extends SecretOption {
-  nodeScope: string[];
-  holderNode: string | null;
-}
+const tincKind = (item?: Record<string, unknown>) => item?.keyFormat === "ed25519" ? "tinc-ed25519-private" : "tinc-rsa-private";
+const tincLabel = (kind: string) => kind === "tinc-ed25519-private" ? "Ed25519" : "RSA";
 
 export function NodeSettings(props: { id: string; detail: NodeDetail; role: Role }) {
   const s = useConfig();
   const catalog = useAsync(() => get<CatalogEntry[]>("/api/v1/packages"), []);
   const nodeSchema = useAsync(() => get<JsonSchema>("/api/v1/schemas/node-config"), []);
-  const secrets = useAsync(() => get<Secret[]>("/api/v1/secrets"), []);
   const [section, setSection] = useState("features");
+  const secrets = useAsync(() => get<Secret[]>("/api/v1/secrets"), [props.id, section], section === "features" ? 10_000 : undefined);
   const [rawText, setRawText] = useState<string | null>(null);
   const editable = props.role !== "viewer";
   if (s.error && !s.loaded) {
@@ -52,7 +51,7 @@ export function NodeSettings(props: { id: string; detail: NodeDetail; role: Role
   const setSpec = (next: Record<string, any>) => setNodeSpec(props.id, next);
   const problems = problemsFor(s.preview, props.id);
   // Only keys this node may receive: its own node-held keys and manager-held secrets scoped to it.
-  const usable = secrets.data.filter((x) => (x.holder === "node" ? x.holderNode === props.id : x.nodeScope.includes(props.id) || x.kind === "pem-certificate" || x.kind === "pem-crl"));
+  const usable = secrets.data.filter((x) => !deleting(x) && (x.holder === "node" ? x.holderNode === props.id : x.nodeScope.includes(props.id) || x.kind === "pem-certificate" || x.kind === "pem-crl"));
 
   return (
     <div>
@@ -64,6 +63,7 @@ export function NodeSettings(props: { id: string; detail: NodeDetail; role: Role
           { id: "features", label: t("Features") },
           { id: "general", label: t("General") },
           { id: "network", label: t("Network") },
+          { id: "keys", label: t("Keys and secrets") },
           { id: "raw", label: t("Advanced: raw JSON") },
         ]}
         active={section}
@@ -76,6 +76,7 @@ export function NodeSettings(props: { id: string; detail: NodeDetail; role: Role
         {section === "general" && <GeneralEditor spec={spec} onChange={setSpec} />}
         {section === "network" && <NetworkEditor spec={spec} onChange={setSpec} schema={nodeSchema.data} problems={problems} internalAsn={s.doc.routing?.internalAsn} />}
       </fieldset>
+      {section === "keys" && <Keys node={props.id} admin={props.role === "admin"} />}
       {section === "features" && (
         <FeaturesEditor node={props.id} detail={props.detail} spec={spec} onChange={setSpec} catalog={catalog.data} secrets={usable} problems={problems} role={props.role} reloadSecrets={secrets.reload} mihomo={s.doc.mihomo} asAddresses={s.doc.asAddresses} />
       )}
@@ -278,7 +279,7 @@ function FeaturesEditor(props: {
   spec: Record<string, any>;
   onChange: (s: Record<string, any>) => void;
   catalog: CatalogEntry[];
-  secrets: SecretOption[];
+  secrets: Secret[];
   problems: Array<{ path: string; message: string }>;
   role: Role;
   reloadSecrets: () => void;
@@ -295,6 +296,12 @@ function FeaturesEditor(props: {
   // packages without settings of their own (FRR, compiled from the other features: D24) are not listed
   const configurable = props.catalog.filter((c) => c.ui && (c.ui.settings?.length || c.ui.collections?.length) && (c.manifest.role === "service-adapter" || c.manifest.role === "binary-provider"));
   const services = props.spec.services ?? {};
+  const { doc } = useConfig();
+  const formats = new Set(Object.entries(doc.nodes).flatMap(([id, spec]) => {
+    const mesh = spec.services?.tinc;
+    return id !== props.node && mesh && mesh.enabled !== false ? [tincKind(mesh)] : [];
+  }));
+  const meshKind = formats.size === 1 ? [...formats][0] : undefined;
 
   const secretAction = (req: SecretRequest) => new Promise<Record<string, unknown> | undefined>((resolve) => setSecretReq({ req, resolve }));
 
@@ -375,7 +382,8 @@ function FeaturesEditor(props: {
                   {present && <Checkbox label={binaryProvider ? t("Request packaged binary") : t("Enabled")} checked={cfg.enabled !== false} onChange={(v) => props.onChange({ ...props.spec, services: { ...services, [short]: { ...cfg, enabled: v } } })} />}
                   {!present ? (
                     <Button small variant="primary" onClick={() => {
-                      props.onChange({ ...props.spec, services: { ...services, [short]: hasCollection ? { enabled: true, instances: [] } : { enabled: true } } });
+                      const defaults = short === "tinc" && meshKind === "tinc-ed25519-private" ? { keyFormat: "ed25519" } : {};
+                      props.onChange({ ...props.spec, services: { ...services, [short]: hasCollection ? { enabled: true, instances: [] } : { enabled: true, ...defaults } } });
                       setOpen((previous) => ({ ...previous, [short]: true }));
                     }}>{binaryProvider ? t("Install packaged binary") : t("Add")}</Button>
                   ) : (
@@ -393,6 +401,13 @@ function FeaturesEditor(props: {
             }
           >
             {present && ["tinc", "wireguard", "openvpn"].includes(short) && <p class="small muted">{t("Tinc and external connections also install FRR routing support automatically.")}</p>}
+            {present && short === "tinc" && (
+              <div class={`callout ${formats.size > 1 || (meshKind && meshKind !== tincKind(cfg)) ? "warn" : "info"}`}>
+                {t("All enabled Tinc members must use the same key format.")} {meshKind && t("Other members use {format}.", { format: tincLabel(meshKind) })}
+                {props.secrets.some((key) => key.id === cfg.privateKeyRef && key.kind !== tincKind(cfg)) &&
+                  <div>{t("The selected key has a different format. Choose a matching key or use New to change its format.")}</div>}
+              </div>
+            )}
             {!installed && (
               <div class={`callout ${installation && props.detail.report?.update?.error ? "bad" : "info"}`} style={{ overflowWrap: "anywhere" }}>
                 {hasUpdater
@@ -416,7 +431,7 @@ function FeaturesEditor(props: {
                 packageVersion: p?.installedVersion ?? row.packageVersion,
                 upstreamVersion: row.upstreamVersion ?? row.version,
               } : row) : runtime}
-              secrets={props.secrets}
+              secrets={short === "tinc" ? props.secrets.filter((key) => key.kind === tincKind(cfg) || key.id === cfg?.privateKeyRef) : props.secrets}
               problems={props.problems}
               readOnly={readOnly}
               onAction={!binaryProvider || (installed && present && cfg.enabled !== false) ? (req) => void onAction(req, pkg) : undefined}
@@ -428,6 +443,7 @@ function FeaturesEditor(props: {
       {secretReq && (
         <SecretDialog
           node={props.node}
+          secrets={props.secrets}
           req={secretReq.req}
           onDone={(patch) => {
             secretReq.resolve(patch);
@@ -441,19 +457,18 @@ function FeaturesEditor(props: {
   );
 }
 
-/** Queues key generation on the node; the private key never leaves it, the public key returns with the job result. */
-/**
- * Requests a key generated on the node (D28). Returns whether generation is already queued; otherwise the key is
- * pending until the node has the package installed (after applying), then generated and distributed automatically.
- */
-async function generateOnNode(node: string, pkg: string, short: string, secretId: string, item: Record<string, unknown>, replace: boolean): Promise<boolean> {
-  const keyKind = short === "wireguard" ? "wireguard-private-key" : short === "tinc" ? (item.keyFormat === "ed25519" ? "tinc-ed25519-private" : "tinc-rsa-private") : "pem-private-key";
-  const r = await post<{ pending: boolean; jobId: string | null }>(`/api/v1/nodes/${encodeURIComponent(node)}/keys`, { secretId, keyKind, package: pkg, replace });
-  return !!r.jobId || !r.pending;
+type KeyResult = { pending: boolean; jobId: string | null };
+
+/** Generation may be queued, waiting for package installation (D28), or unnecessary for an existing key. */
+function generateOnNode(node: string, pkg: string, short: string, secretId: string, item: Record<string, unknown>, replace: boolean, existing?: Secret) {
+  const keyKind = short === "wireguard" ? "wireguard-private-key" : short === "tinc" ? tincKind(item) : "pem-private-key";
+  return post<KeyResult>(`/api/v1/nodes/${encodeURIComponent(node)}/keys`, {
+    secretId, keyKind, package: pkg, replace, expectedVersion: existing?.version, expectedCreatedAt: existing?.createdAt,
+  });
 }
 
-const keyToast = (node: string, queued: boolean) =>
-  queued
+const keyToast = (node: string, result: KeyResult) =>
+  !result.pending ? t("Using the existing key. No new key was generated.") : result.jobId
     ? t("Key generation queued on {node}; the private key stays on the node.", { node })
     : t("{node} generates the key once its package is installed (after you apply); it is then distributed automatically.", { node });
 
@@ -472,12 +487,24 @@ function secretKindOf(req: SecretRequest): "node-key" | "certificate" | "ca" | "
   return "value";
 }
 
-function SecretDialog(props: { node: string; req: SecretRequest; onDone: (patch: Record<string, unknown> | undefined) => void }) {
+function SecretDialog(props: { node: string; req: SecretRequest; secrets: Secret[]; onDone: (patch: Record<string, unknown> | undefined) => void }) {
   const kind = secretKindOf(props.req);
   const field = props.req.field.split(".").pop()!;
   const itemId = String(props.req.item.id ?? props.req.short);
   const cas = useAsync(() => (kind === "certificate" || kind === "ca" ? get<Ca[]>("/api/v1/pki/cas") : Promise.resolve([] as Ca[])), [kind]);
-  const [id, setId] = useState(`${props.req.short}-${props.node}-${itemId}-${field.replace(/Ref$/, "")}`.toLowerCase().replace(/[^a-z0-9_-]/g, "-"));
+  const tinc = kind === "node-key" && props.req.short === "tinc";
+  const desired = tincKind(props.req.item);
+  const defaultId = `${props.req.short}-${props.node}-${itemId}-${field.replace(/Ref$/, "")}`.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const [id, setId] = useState(tinc && props.req.item.privateKeyRef ? String(props.req.item.privateKeyRef) : defaultId);
+  const [confirmed, setConfirmed] = useState("");
+  const tincKeys = props.secrets.filter((key) => key.holderNode === props.node && ["tinc-rsa-private", "tinc-ed25519-private"].includes(key.kind));
+  const existing = tinc ? tincKeys.find((key) => key.id === id) : undefined;
+  const changeFormat = !!existing && existing.kind !== desired;
+  const published = useConfig().published.nodes[props.node]?.services?.tinc;
+  const inUse = changeFormat && published?.enabled !== false && published?.privateKeyRef === id;
+  const confirmation = changeFormat ? `${id}/${existing.createdAt}/${existing.version}/${desired}` : "";
+  const canCreate = !inUse && (!changeFormat || confirmed === confirmation)
+    && (kind === "certificate" || kind === "ca" || !!id.trim());
   const [ca, setCa] = useState("");
   const isServer = props.req.item.role === "server" || props.req.item.kind === "access";
   const [cn, setCn] = useState(`${props.node}-${itemId}`);
@@ -490,7 +517,7 @@ function SecretDialog(props: { node: string; req: SecretRequest; onDone: (patch:
     try {
       let patch: Record<string, unknown> | undefined;
       if (kind === "node-key") {
-        const queued = await generateOnNode(props.node, `meduza-np-${props.req.short}`, props.req.short, id, props.req.item, false);
+        const queued = await generateOnNode(props.node, `meduza-np-${props.req.short}`, props.req.short, id, props.req.item, changeFormat, existing);
         toast(keyToast(props.node, queued), "ok");
         patch = { [field]: id };
       } else if (kind === "certificate") {
@@ -527,7 +554,11 @@ function SecretDialog(props: { node: string; req: SecretRequest; onDone: (patch:
     value: msg("Enter a secret value"),
   } as const;
   return (
-    <Modal title={t(titles[kind])} onClose={() => props.onDone(undefined)} actions={<Button variant="primary" busy={busy} disabled={(kind === "value" && !value) || ((kind === "certificate" || kind === "ca") && !caId)} onClick={run}>{t("Create")}</Button>}>
+    <Modal title={t(titles[kind])} onClose={() => props.onDone(undefined)} actions={
+      <Button variant={changeFormat ? "danger" : "primary"} busy={busy} disabled={!canCreate || (kind === "value" && !value) || ((kind === "certificate" || kind === "ca") && !caId)} onClick={run}>
+        {changeFormat ? t("Change format") : existing?.publicValue ? t("Use existing key") : t("Create")}
+      </Button>
+    }>
       {kind === "node-key" && <p class="small muted">{t("The private key is generated on {node} and never leaves it; its public key is shared with the peers automatically.", { node: props.node })}</p>}
       {kind === "certificate" && <p class="small muted">{t("Issues a {usage} certificate and key from the cluster CA; they are delivered only to {node}.", { usage: t(isServer ? "server" : "client"), node: props.node })}</p>}
       {kind === "static-key" && <p class="small muted">{t("Both ends of the tunnel need this key; give it to an external peer from its export.")}</p>}
@@ -541,7 +572,18 @@ function SecretDialog(props: { node: string; req: SecretRequest; onDone: (patch:
         </Loadable>
       )}
       {kind === "certificate" && <Field label={t("Common name")}><TextInput value={cn} onInput={setCn} /></Field>}
-      {kind !== "certificate" && kind !== "ca" && <Field label={t("Secret ID")}><TextInput mono value={id} onInput={setId} /></Field>}
+      {tinc && <Field label={t("Secret ID")} help={t("New key format is {format}. Enter an existing ID to reuse it or change its format.", { format: tincLabel(desired) })}>
+        <input class="mono" type="text" list="tinc-key-ids" value={id} onInput={(e) => { setId(e.currentTarget.value); setConfirmed(""); }} />
+        <datalist id="tinc-key-ids">{tincKeys.map((key) => <option value={key.id}>{tincLabel(key.kind)}</option>)}</datalist>
+      </Field>}
+      {changeFormat && (inUse ?
+        <div class="callout warn">{t("This key is still in use. Disable Tinc and apply before changing its format, or use a different ID.")}</div> :
+        <div class="callout warn">
+          <p>{t("Changing {id} from {from} to {to} generates a new key pair and permanently replaces the old one on {node}.", { id, from: tincLabel(existing.kind), to: tincLabel(desired), node: props.node })}</p>
+          <Checkbox label={t("I understand and want to replace this key now.")} checked={confirmed === confirmation} onChange={(v) => setConfirmed(v ? confirmation : "")} />
+        </div>
+      )}
+      {!tinc && kind !== "certificate" && kind !== "ca" && <Field label={t("Secret ID")}><TextInput mono value={id} onInput={setId} /></Field>}
       {kind === "value" && (
         <Field label={t("Value")} help={t("Stored encrypted; delivered only to this node.")}>
           <input type="password" value={value} onInput={(e) => setValue((e.target as HTMLInputElement).value)} autoComplete="off" />

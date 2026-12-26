@@ -248,6 +248,35 @@ of the planner service (or the procd init script) stops them.
 | Remove a component (container) | disable/remove its services in the published manager configuration and drop it from `MEDUZA_NP_COMPONENTS`, then re-create containers with `run.sh --again` (or restart the Quadlet services); identity, configs and manual provider files stay |
 | Uninstall | stop the services, remove the packages or units; delete `/var/lib/meduza-np` (or the volumes) only if the node identity should go too |
 
+### Tinc keys and recovery
+
+Each enabled member of the internal mesh uses one key pair. All enabled members must use the same
+`keyFormat`. The default is RSA. Ed25519 needs the Tinc 1.1 control tool on every participating node.
+Manager checks the member, its key type and the public material before publishing, including automatic
+publication after generation. A mixed mesh fails preview without changing any node's desired revision.
+
+1. If an older revision failed at `services/tinc/hosts/…/publicKey`, disable Tinc on the conflicting
+   member and apply. Check that the other nodes have recovered. A host index belongs to a particular
+   recipient's peer list and can differ across nodes.
+2. Update Manager first, then Planner and the Tinc adapter on the affected nodes. Check the node's
+   applied revision before replacing a key. A disabled member keeps its settings in Manager.
+3. Open **Node → Settings → Features → Tinc → Keys**. Choose the mesh format, select **New…** and
+   enter the node's existing key ID. Confirm **Change format** to replace an idle key pair on the node.
+   Reusing the ID with the same format keeps the current key. To keep an active key available for
+   rollback, generate under a different ID and switch references together in one publication.
+4. Enable the member, review and apply. If its package is missing, the key request waits for installation.
+   Peers receive the member's public key automatically once it is ready. Check **Diagnostics → Jobs**
+   if generation fails.
+
+Administrators can filter **Global settings → Keys and secrets** or **Node → Settings → Keys and secrets**
+by **Unused only**. Remove references from saved changes and published settings, including disabled
+features, and wait for nodes to apply the removal. Deleting a key is independent of the Apply button.
+Manager cancels undelivered requests and waits for the holding Planner to confirm private key removal
+before releasing an issued key's ID. An offline node keeps the request pending. After a failed or
+expired request, check the node and retry. For a revoked node, **Remove record** explicitly clears
+only the Manager entry. Retire the private key on that host separately. Rolling back a configuration
+cannot recover a replaced or deleted node-local private key.
+
 ## 6. Routing roles (D17, D18, D24, D25)
 
 - There are no FRR settings to write. Internal LANs: every Tinc mesh member always runs iBGP + BFD with all the

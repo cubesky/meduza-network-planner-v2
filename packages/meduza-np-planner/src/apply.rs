@@ -129,7 +129,15 @@ pub fn service_enabled(v: &Value) -> bool {
     }
 }
 
-fn collect_refs(v: &Value, out: &mut BTreeSet<String>) {
+pub(crate) fn pending_tinc_kind(tinc: &Value, id: &str) -> Option<String> {
+    if tinc.get("privateKeyRef")?.as_str()? != id || tinc.get("publicKey").is_some() {
+        return None;
+    }
+    let format = tinc.get("keyFormat").and_then(Value::as_str).unwrap_or("rsa");
+    Some(format!("tinc-{format}-private"))
+}
+
+pub(crate) fn collect_refs(v: &Value, out: &mut BTreeSet<String>) {
     match v {
         Value::Object(map) => {
             // Match Manager's secret delivery and plugin activation: a disabled instance/peer may retain
@@ -223,8 +231,20 @@ impl Engine {
         let mut out = config.clone();
         for r in refs {
             if let std::collections::btree_map::Entry::Vacant(slot) = out.secrets.entry(r) {
-                if let Some(v) = self.keystore.as_secret(slot.key()) {
-                    slot.insert(v);
+                if let Ok(Some(key)) = self.keystore.get(slot.key()) {
+                    // A pending same-ID Tinc format switch can still have the previous private key on disk.
+                    // Hold back only Tinc until generation completes, just as for a brand new key (D28).
+                    if let Some((tinc, expected)) =
+                        out.services.get_mut("tinc").and_then(|t| pending_tinc_kind(t, slot.key()).map(|kind| (t, kind)))
+                    {
+                        if key.kind != expected {
+                            continue;
+                        }
+                        if let Some(public) = key.public_value {
+                            tinc["publicKey"] = Value::String(public);
+                        }
+                    }
+                    slot.insert(meduza_np_protocol::config::SecretValue { kind: key.kind, value: key.value });
                 }
             }
         }

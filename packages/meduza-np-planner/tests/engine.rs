@@ -485,6 +485,48 @@ async fn tunnel_delivery_failures_retry_only_the_failed_instance() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn node_key_replacement_and_deletion_obey_the_last_successful_configuration() {
+    use meduza_np_planner::{keystore::StoredKey, state::save_last_good, sync::Planner};
+    let Some(env) = setup("tinc-key-lifecycle") else { return };
+    let mut reg = registry::scan(&env.paths.packages, &Default::default());
+    // Simulate a registered Tinc package. The pending key must keep the plugin from being invoked.
+    let mut tinc = reg.by_short("avahi").unwrap().clone();
+    tinc.manifest.package = "meduza-np-tinc".into();
+    reg.packages.insert(tinc.manifest.package.clone(), tinc);
+    let p = Planner::new(env.paths.clone(), Default::default(), env.engine, reg);
+    let id = "private-key";
+    let ed = StoredKey { kind: "tinc-ed25519-private".into(), value: "first".into(), public_value: Some("ed".into()) };
+    let rsa = StoredKey { kind: "tinc-rsa-private".into(), value: "second".into(), public_value: Some("rsa".into()) };
+    let save = |service: Value| {
+        let raw = json!({"schemaVersion":1, "revision":"rev-000001", "node":{"id":"test"}, "services":{"tinc":service}});
+        save_last_good(&env.paths, &raw, &canonical_digest(&raw).unwrap(), &[]).unwrap();
+    };
+    p.store_generated_key(id, &ed, false).await.unwrap();
+    save(json!({"privateKeyRef":id,"keyFormat":"ed25519","publicKey":"ed"}));
+    assert!(p.delete_unused_key(id, &ed.kind, "ed").await.unwrap_err().contains("still in use"));
+    assert!(p.store_generated_key(id, &rsa, true).await.unwrap_err().contains("still in use"));
+    assert_eq!(p.engine.keystore.get(id).unwrap().unwrap().value, "first");
+    // A pending D28 replacement still references this ID, but now requires the new format.
+    save(json!({"privateKeyRef":id}));
+    let mut raw = meduza_np_planner::state::load_last_good(&env.paths).unwrap().unwrap().raw;
+    raw["services"]["avahi"] = json!({"instances":[{"id":"local"}]});
+    let pending = p.engine.prepare(&raw, &canonical_digest(&raw).unwrap(), &p.registry(), &p.platform).await.unwrap();
+    assert_eq!(pending.held_back, ["tinc"]);
+    assert!(pending.warnings.iter().any(|w| w.contains("waiting for private-key")));
+    assert!(pending.plans.iter().any(|(_, plan)| plan.instance == "avahi/local"));
+    assert!(pending.raw.get("secrets").is_none());
+    assert!(p.store_generated_key(id, &rsa, false).await.is_err());
+    p.store_generated_key(id, &rsa, true).await.unwrap();
+    assert!(p.delete_unused_key(id, &rsa.kind, "rsa").await.is_err());
+    save(json!({"privateKeyRef":id,"enabled":false}));
+    assert!(p.delete_unused_key(id, &ed.kind, "ed").await.is_err());
+    assert_eq!(p.engine.keystore.get(id).unwrap().unwrap().value, "second");
+    p.delete_unused_key(id, &rsa.kind, "rsa").await.unwrap();
+    p.delete_unused_key(id, &rsa.kind, "rsa").await.unwrap();
+    assert!(p.engine.keystore.get(id).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn disabled_secret_refs_do_not_hold_back_enabled_instances_or_peers() {
     let _native_env = NATIVE_TOOL_ENV.lock().await;
     let Some(env) = setup("disabled-secret-refs") else { return };

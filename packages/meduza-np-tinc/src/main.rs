@@ -30,7 +30,7 @@ fn reach_records(run_dir: &str, cfg: &tinc::TincConfig) -> BTreeMap<String, BTre
 }
 
 /// Runs a key generation command in a scratch config dir, answering prompts with defaults, bounded in time.
-fn keygen(program: &Path, args: &[&str], dir: &Path) -> Result<(), PluginError> {
+fn keygen(program: &Path, args: &[&str]) -> Result<(), PluginError> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -41,7 +41,7 @@ fn keygen(program: &Path, args: &[&str], dir: &Path) -> Result<(), PluginError> 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"\n\n\n");
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + Duration::from_secs(105);
     loop {
         if let Some(status) = child.try_wait().map_err(|e| PluginError::new("keygen-failed", e.to_string()))? {
             if status.success() {
@@ -51,22 +51,23 @@ fn keygen(program: &Path, args: &[&str], dir: &Path) -> Result<(), PluginError> 
             if let Some(mut e) = child.stderr.take() {
                 let _ = std::io::Read::read_to_string(&mut e, &mut err);
             }
-            let _ = std::fs::remove_dir_all(dir);
             return Err(PluginError::new("keygen-failed", err.trim().chars().take(300).collect::<String>()));
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = child.wait();
             return Err(PluginError::new("keygen-failed", "key generation timed out"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-fn extract_block(text: &str, begin: &str, end: &str) -> Option<String> {
-    let s = text.find(begin)?;
-    let e = text[s..].find(end)? + s + end.len();
-    Some(text[s..e].to_string())
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Plugin for Tinc {
@@ -97,49 +98,43 @@ impl Plugin for Tinc {
         }
         let format = match req.params.get("keyKind").and_then(Value::as_str) {
             Some("tinc-ed25519-private") => tinc::KeyFormat::Ed25519,
-            _ => tinc::KeyFormat::Rsa,
+            Some("tinc-rsa-private") | None => tinc::KeyFormat::Rsa,
+            _ => return Err(PluginError::new("invalid-params", "expected a Tinc RSA or Ed25519 key kind")),
         };
         let tincd = PathBuf::from(&req.provider(tinc::SLOT)?.path);
-        let mut rnd = [0u8; 8];
-        for (i, b) in rnd.iter_mut().enumerate() {
-            *b = (std::process::id() as u8).wrapping_add(i as u8).wrapping_mul(31)
-                ^ (std::time::SystemTime::now().elapsed().map(|d| d.subsec_nanos() as u8).unwrap_or(7));
+        let ctl = tincd.with_file_name("tinc");
+        let io_error = |e: std::io::Error| PluginError::new("keygen-failed", e.to_string());
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let path = Path::new(&req.context.run_dir).join(format!("tinc-keygen-{}-{stamp}", std::process::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&path).map_err(io_error)?;
+        #[cfg(not(unix))]
+        std::fs::create_dir(&path).map_err(io_error)?;
+        let scratch = Scratch(path);
+        let dir = &scratch.0;
+        std::fs::create_dir(dir.join("hosts")).map_err(io_error)?;
+        std::fs::write(dir.join("tinc.conf"), "Name = keygen\n").map_err(io_error)?;
+        let dir_s = dir.to_string_lossy();
+        // 1.1 moved both generators to the sibling control tool. Its tincd rejects the 1.0 -K option.
+        match format {
+            tinc::KeyFormat::Rsa if ctl.is_file() => keygen(&ctl, &["-c", &dir_s, "generate-rsa-keys", "4096"])?,
+            tinc::KeyFormat::Rsa => keygen(&tincd, &["-c", &dir_s, "-K4096"])?,
+            tinc::KeyFormat::Ed25519 => keygen(&ctl, &["-c", &dir_s, "generate-ed25519-keys"])?,
         }
-        let dir = Path::new(&req.context.run_dir).join(format!(
-            "tinc-keygen-{}-{}",
-            std::process::id(),
-            rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        ));
-        std::fs::create_dir_all(dir.join("hosts")).map_err(|e| PluginError::new("internal", e.to_string()))?;
-        std::fs::write(dir.join("tinc.conf"), "Name = keygen\n").map_err(|e| PluginError::new("internal", e.to_string()))?;
-        let dir_s = dir.to_string_lossy().into_owned();
-        let result = match format {
-            tinc::KeyFormat::Rsa => {
-                keygen(&tincd, &["-c", &dir_s, "-K4096"], &dir)?;
-                let private =
-                    std::fs::read_to_string(dir.join("rsa_key.priv")).map_err(|e| PluginError::new("keygen-failed", e.to_string()))?;
-                let host =
-                    std::fs::read_to_string(dir.join("hosts/keygen")).map_err(|e| PluginError::new("keygen-failed", e.to_string()))?;
-                let public = extract_block(&host, "-----BEGIN RSA PUBLIC KEY-----", "-----END RSA PUBLIC KEY-----")
-                    .ok_or_else(|| PluginError::new("keygen-failed", "no public key in generated host file"))?;
-                json!({"privateKey": private.trim(), "publicKey": public})
-            }
-            tinc::KeyFormat::Ed25519 => {
-                let ctl = tincd.with_file_name("tinc");
-                keygen(&ctl, &["-c", &dir_s, "generate-ed25519-keys"], &dir)?;
-                let private =
-                    std::fs::read_to_string(dir.join("ed25519_key.priv")).map_err(|e| PluginError::new("keygen-failed", e.to_string()))?;
-                let host =
-                    std::fs::read_to_string(dir.join("hosts/keygen")).map_err(|e| PluginError::new("keygen-failed", e.to_string()))?;
-                let public = host
-                    .lines()
-                    .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "Ed25519PublicKey").map(|(_, v)| v.trim().to_string()))
-                    .ok_or_else(|| PluginError::new("keygen-failed", "no Ed25519PublicKey in generated host file"))?;
-                json!({"privateKey": private.trim(), "publicKey": public})
-            }
+        let host = std::fs::read_to_string(dir.join("hosts/keygen")).map_err(io_error)?;
+        let (file, public) = match format {
+            tinc::KeyFormat::Rsa => ("rsa_key.priv", tinc::rsa_public(&host)),
+            tinc::KeyFormat::Ed25519 => (
+                "ed25519_key.priv",
+                host.lines()
+                    .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "Ed25519PublicKey").map(|(_, v)| v.trim().to_string())),
+            ),
         };
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(result)
+        let private = std::fs::read_to_string(dir.join(file)).map_err(io_error)?;
+        let public = public
+            .filter(|key| format.valid_public(key) && format.valid_private(&private))
+            .ok_or_else(|| PluginError::new("keygen-failed", format!("invalid {format:?} key pair from Tinc")))?;
+        Ok(json!({"privateKey": private.trim(), "publicKey": public}))
     }
 }
 
