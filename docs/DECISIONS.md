@@ -157,10 +157,17 @@ without RTC):
 - Metadata: `channels/<ch>.json` → `releases/<group>/manifest.json`, each with `<file>.sig` = `SignatureFile` (Ed25519
   over the exact served bytes; several signatures for key rotation). Trust store `TrustStore` from
   `MEDUZA_NP_TRUST_FILE`, `/etc/meduza-np/trust/release-keys.json`, then `/usr/share/meduza-np/trust/release-keys.json`
-  (threshold, `notAfter`, `revoked`). Checks: signature, pointer digest = manifest sha256, version/sequence agree,
-  `expiresAt` (pointer and manifest) not passed, sequence ≥ highest accepted (`state.json`). A pinned group
-  (`MEDUZA_NP_GROUP_VERSION`) skips the pointer and its expiry (explicit operator choice) but not the signature.
-  Recovery from expired metadata = re-sign/republish the pointer (release tooling); nodes never accept expired data.
+  (threshold, `notAfter`, `revoked`). The updater checks both signatures, the manifest digest, matching group version
+  and sequence, and sequence ≥ highest accepted (`state.json`). Channel checks enforce each explicit `expiresAt`.
+  Pinning a group with `MEDUZA_NP_GROUP_VERSION` skips the channel and permits an older or expired group while
+  still verifying the manifest signature and requested version.
+- Signed metadata has no default deadline so infrequently published channels remain usable. Without a deadline
+  the updater cannot detect a source that keeps serving the same signed sequence indefinitely. Publishers that
+  need a freshness limit can set `--expires-days N` on `group` (both files) or `sign-pointer` (pointer only).
+  Updaters through v0.5.0 require both timestamps. If the baseline contains an updater and an `expiresAt`,
+  `group` keeps the field with `9999-12-31T23:59:59Z` meaning no deadline, including for nodes skipping releases.
+  `sign-pointer` makes the same decision from its target manifest. New feeds omit the field. Once the old clients
+  have migrated, `group --expires-days 0` removes the compatibility field from both files for subsequent releases.
 - Sources: `https://` (http only with `MEDUZA_NP_UPDATE_ALLOW_HTTP=1`), `file:///` or an absolute directory = offline
   import. Downloads use curl/wget through `plugin-sdk::fetch` (streamed to staging, bounded); verification is Rust.
 - Resolve: `Selection::Installed` (native: update what is installed, a new required dependency *blocks*) or
@@ -208,7 +215,8 @@ without RTC):
   to the release version, binaries placed at the manifest entrypoint / `usr/bin`, provider recipe trees merged.
 - `group` refuses an incomplete group (missing platform artifact, reused package absent from the baseline, version
   mismatch), never rewrites an existing immutable `releases/<v>/manifest.json` with different content, re-verifies
-  every archive before publishing, and writes the channel pointer last. `sign-pointer` refreshes expiry.
+  every archive before publishing, and writes the channel pointer last. `sign-pointer` only replaces the pointer.
+  A manifest with an expired deadline requires a new signed group with a higher sequence.
 - `release.yml`: plan (tests, baseline from Pages, fingerprints/matrix) → per-target Rust build of changed packages
   (one cargo invocation per target, ELF/QEMU checks) + provider recipe builds → publish (verify reused artifacts by
   digest, draft Release, upload only missing assets, sign, check every URL, undraft) → Pages (merge immutable

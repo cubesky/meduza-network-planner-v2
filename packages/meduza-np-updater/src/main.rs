@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use meduza_np_updater::config::{Backend, Config};
-use meduza_np_updater::engine::{Engine, Outcome, EXIT_SELF_RESTART};
+use meduza_np_updater::engine::{Available, Engine, Outcome, EXIT_SELF_RESTART};
 use meduza_np_updater::image;
 use meduza_np_updater::openwrt::SystemRunner;
 use meduza_np_updater::planner::UdsPlanner;
@@ -106,10 +106,7 @@ fn main() {
     match cmd {
         "activate-updater" => engine.activate_updater().unwrap_or_else(|e| fail(e)),
         "check" => match engine.check() {
-            Ok(g) => print(
-                &json!({"groupVersion": g.manifest.group_version, "sequence": g.manifest.sequence, "expiresAt": g.manifest.expires_at, "signedBy": g.signed_by}),
-                json_out,
-            ),
+            Ok(g) => print(&json!(Available::from(&g).for_display()), json_out),
             Err(e) => fail(e),
         },
         "plan" => {
@@ -199,6 +196,8 @@ platformDigest={}",
 
 pub fn status(engine: &Engine<'_>) -> serde_json::Value {
     let cfg = engine.cfg;
+    let mut state = engine.load_state();
+    state.available = state.available.map(Available::for_display);
     json!({
         "backend": cfg.backend.name(),
         "platform": cfg.platform,
@@ -209,7 +208,7 @@ pub fn status(engine: &Engine<'_>) -> serde_json::Value {
         "components": cfg.components,
         "installed": engine.installed().ok(),
         "journal": engine.load_journal(),
-        "state": engine.load_state(),
+        "state": state,
         "control": engine.load_control(),
     })
 }

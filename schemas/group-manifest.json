@@ -165,7 +165,11 @@
       "$ref": "#/$defs/Compatibility"
     },
     "expiresAt": {
-      "type": "string"
+      "description": "Optional RFC 3339 deadline for channel updates. Omitted for an unlimited lifetime.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "formatVersion": {
       "format": "uint32",
@@ -211,7 +215,6 @@
     "sequence",
     "sourceCommit",
     "publishedAt",
-    "expiresAt",
     "platforms",
     "compatibility",
     "packages"

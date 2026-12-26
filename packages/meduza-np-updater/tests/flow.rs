@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use meduza_np_protocol::group::{Artifact, ChannelPointer, Compatibility, GroupManifest, GroupPackage, TrustStore};
+use meduza_np_protocol::group::{Artifact, ChannelPointer, Compatibility, GroupManifest, GroupPackage, TrustStore, LEGACY_NO_EXPIRY};
 use meduza_np_protocol::manifest::ApiRange;
 use meduza_np_updater::config::{Backend, Config};
 use meduza_np_updater::engine::{Engine, Outcome, Phase};
@@ -117,7 +117,7 @@ impl Env {
         std::fs::write(self.repo.join(format!("{rel}.sig")), serde_json::to_vec(&s).unwrap()).unwrap();
     }
 
-    fn publish(&self, version: &str, sequence: u64, packages: Vec<GroupPackage>, expires: &str) {
+    fn publish(&self, version: &str, sequence: u64, packages: Vec<GroupPackage>, expires: Option<&str>) {
         let r = ApiRange { min: 1, max: 1 };
         let m = GroupManifest {
             format_version: 1,
@@ -125,7 +125,7 @@ impl Env {
             sequence,
             source_commit: "abc".into(),
             published_at: "2026-10-01T00:00:00Z".into(),
-            expires_at: expires.into(),
+            expires_at: expires.map(str::to_owned),
             platforms: vec!["linux/amd64".into()],
             compatibility: Compatibility { planner_api: r, manager_api: r, config_schema: r },
             packages,
@@ -139,7 +139,7 @@ impl Env {
         self.point(version, sequence, &meduza_np_protocol::digest::sha256_hex(&bytes), expires);
     }
 
-    fn point(&self, version: &str, sequence: u64, sha: &str, expires: &str) {
+    fn point(&self, version: &str, sequence: u64, sha: &str, expires: Option<&str>) {
         let p = ChannelPointer {
             format_version: 1,
             channel: "stable".into(),
@@ -147,7 +147,7 @@ impl Env {
             sequence,
             manifest: format!("releases/{version}/manifest.json"),
             manifest_sha256: sha.into(),
-            expires_at: expires.into(),
+            expires_at: expires.map(str::to_owned),
             published_at: "2026-10-01T00:00:00Z".into(),
         };
         std::fs::create_dir_all(self.repo.join("channels")).unwrap();
@@ -227,7 +227,54 @@ fn current_file(cfg: &Config, rel: &str) -> Option<String> {
     std::fs::read_to_string(store.current_path(rel)?).ok()
 }
 
-const FAR: &str = "2099-01-01T00:00:00Z";
+const FAR: Option<&str> = Some("2099-01-01T00:00:00Z");
+
+#[test]
+fn optional_expiry_is_independent_for_pointer_and_manifest() {
+    let env = Env::new("expiry");
+    let cfg = env.config(None);
+    let planner = FakePlanner { store: cfg.store_dir(), up: Cell::new(false), boot: Cell::new(1), calls: RefCell::new(vec![]) };
+    let deadline = "2026-12-16T22:19:22Z";
+    let at = meduza_np_plugin_sdk::rfc3339_to_unix(deadline).unwrap();
+    let clock = Cell::new(at - 1);
+    let now_fn = || clock.get();
+    let e = engine(&cfg, &planner, &now_fn);
+    env.publish("v0.5.0", 1, vec![], Some(deadline));
+    let raw = std::fs::read(env.repo.join("releases/v0.5.0/manifest.json")).unwrap();
+    let digest = meduza_np_protocol::digest::sha256_hex(&raw);
+    e.check().unwrap();
+    assert_eq!(e.load_state().available.unwrap().expires_at.as_deref(), Some(deadline));
+    clock.set(at);
+    assert_eq!(e.check().unwrap_err().to_string(), format!("metadata-expired: channels/stable.json expired at {deadline}"));
+    env.point("v0.5.0", 1, &digest, None);
+    assert_eq!(e.check().unwrap_err().to_string(), format!("metadata-expired: releases/v0.5.0/manifest.json expired at {deadline}"));
+
+    env.publish("v0.5.1", 2, vec![], None);
+    let raw = std::fs::read(env.repo.join("releases/v0.5.1/manifest.json")).unwrap();
+    let digest = meduza_np_protocol::digest::sha256_hex(&raw);
+    env.point("v0.5.1", 2, &digest, Some("bad-date"));
+    assert_eq!(e.check().unwrap_err().code, "invalid-metadata");
+    assert_eq!(e.load_state().last_sequence["stable"], 1);
+    env.point("v0.5.1", 2, &digest, FAR);
+    e.check().unwrap();
+    assert_eq!(e.load_state().available.unwrap().expires_at.as_deref(), FAR);
+
+    clock.set(at + 100 * 365 * 86_400);
+    assert_eq!(e.check().unwrap_err().code, "metadata-expired");
+    env.point("v0.5.1", 2, &digest, None);
+    e.check().unwrap();
+    let state = e.load_state();
+    assert!(state.last_check_error.is_none());
+    assert!(json!(state.available).get("expiresAt").is_none());
+    env.publish("v0.5.0", 1, vec![], None);
+    assert_eq!(e.check().unwrap_err().code, "rollback-detected");
+    env.publish("v0.5.2", 3, vec![], Some(LEGACY_NO_EXPIRY));
+    e.check().unwrap();
+    let saved = e.load_state().available.unwrap();
+    assert_eq!(saved.expires_at.as_deref(), Some(LEGACY_NO_EXPIRY));
+    assert!(json!(saved.for_display()).get("expiresAt").is_none());
+    std::fs::remove_dir_all(env.root).unwrap();
+}
 
 #[test]
 fn signed_pages_chunks_install_without_the_full_archive_and_reject_invalid_metadata() {
@@ -1088,7 +1135,7 @@ fn bootstrap_upgrade_rollback_and_attacks() {
     std::fs::write(&rel, bytes).unwrap();
     assert_eq!(e.check().unwrap_err().code, "digest-mismatch");
     // Expired metadata (freeze attack).
-    env.publish("v0.4.0", 4, vec![planner2.clone(), wg1.clone(), upd1.clone()], "2026-01-01T00:00:00Z");
+    env.publish("v0.4.0", 4, vec![planner2.clone(), wg1.clone(), upd1.clone()], Some("2026-01-01T00:00:00Z"));
     assert_eq!(e.check().unwrap_err().code, "metadata-expired");
     // Signed by a key the node does not trust.
     env.publish("v0.4.0", 4, vec![planner2, wg1, upd1], FAR);

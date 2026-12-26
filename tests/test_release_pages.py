@@ -56,12 +56,12 @@ def sbom(name, version):
     return api.encoded({"bomFormat": "CycloneDX", "metadata": {"component": {"name": name, "version": version}}})
 
 
-def fixture(site, tag="v0.10.0", sequence=10, channel="stable", pkg_version="0.9.0"):
+def fixture(site, tag="v0.10.0", sequence=10, channel="stable", pkg_version="0.9.0", expires_at=None):
     filename = f"meduza-np-wireguard_{pkg_version}_linux-amd64.tar.gz"
     data = b"verified archive"
     group = {
         "formatVersion": 1, "groupVersion": tag, "sequence": sequence, "sourceCommit": "0123456789abcdef",
-        "publishedAt": "2026-11-02T00:00:00Z", "expiresAt": "2026-12-02T00:00:00Z", "notes": "Package changes",
+        "publishedAt": "2026-11-02T00:00:00Z", "notes": "Package changes",
         "platforms": ["linux/amd64"], "compatibility": {"plannerApi": {"min": 1, "max": 1}},
         "packages": [
             {"name": "meduza-np-wireguard", "version": pkg_version, "fingerprint": "same", "requires": ["meduza-np-planner"],
@@ -74,12 +74,16 @@ def fixture(site, tag="v0.10.0", sequence=10, channel="stable", pkg_version="0.9
                             "oci": "ghcr.io/example/base@sha256:456", "size": 0, "sha256": "456"}]},
         ],
     }
+    if expires_at is not None:
+        group["expiresAt"] = expires_at
     raw = api.encoded(group)
     api.write(site / f"releases/{tag}/manifest.json", raw)
     api.write(site / f"releases/{tag}/manifest.json.sig", b"original manifest signature bytes\n")
     pointer = {"formatVersion": 1, "channel": channel, "groupVersion": tag, "sequence": sequence,
                "manifest": f"releases/{tag}/manifest.json", "manifestSha256": api.sha256(raw),
-               "publishedAt": group["publishedAt"], "expiresAt": group["expiresAt"]}
+               "publishedAt": group["publishedAt"]}
+    if expires_at is not None:
+        pointer["expiresAt"] = expires_at
     api.write(site / f"channels/{channel}.json", pointer)
     api.write(site / f"channels/{channel}.json.sig", b"original channel signature bytes\n")
     return group, filename, data
@@ -194,6 +198,8 @@ class PagesTests(unittest.TestCase):
         self.assertEqual(index["groups"], ["v0.10.0"])
         self.assertEqual(index["channels"], ["stable"])
         latest = json.loads((self.out / "api/v1/channels/stable.json").read_bytes())
+        self.assertNotIn("expiresAt", latest)
+        self.assertNotIn("expiresAt", latest["channelPointer"])
         self.assertEqual(latest["assets"], value["assets"])
         self.assertEqual(latest["images"], value["images"])
         self.assertEqual(latest["channelPointer"]["manifestSha256"], value["manifest"]["sha256"])
@@ -216,7 +222,7 @@ class PagesTests(unittest.TestCase):
 
     def test_legacy_history_and_other_channel_are_preserved_and_backfilled(self):
         old = self.root / "old"
-        fixture(old, "v0.9.0", 9, "beta")
+        fixture(old, "v0.9.0", 9, "beta", expires_at="2026-12-02T00:00:00Z")
         api.write(old / "index.json", {"groups": ["v0.9.0"], "channels": ["beta"]})
         original = files_under(old)
         with server(original) as (base, requests):
@@ -228,6 +234,7 @@ class PagesTests(unittest.TestCase):
             if path != "index.json":
                 self.assertEqual((self.out / path).read_bytes(), raw)
         legacy = json.loads((self.out / "api/v1/releases/v0.9.0.json").read_bytes())
+        self.assertEqual(legacy["expiresAt"], "2026-12-02T00:00:00Z")
         self.assertFalse(legacy["inventoryComplete"], "old releases do not invent SBOM hashes")
         self.assertEqual(len(legacy["assets"]), 1)
         self.assertIn("/releases/v0.9.0/catalog.json", requests)

@@ -1108,7 +1108,9 @@ GitHub Pages 同时提供可浏览升级页和机器可读接口：
 /schemas/...
 ```
 
-manifest 至少包含 formatVersion、groupVersion、sourceCommit、发布时间、序号/有效期、支持平台、包版本/指纹、依赖/冲突、planner/manager/Schema 兼容范围、Release URL、OCI digest、文件大小、SHA-256、是否复用及复用来源、变更与迁移说明。
+manifest 至少包含 formatVersion、groupVersion、sourceCommit、发布时间、序号、支持平台、包版本/指纹、依赖/冲突、planner/manager/Schema 兼容范围、Release URL、OCI digest、文件大小、SHA-256、是否复用及复用来源、变更与迁移说明。
+
+通道指针和包组清单默认长期有效，省略 `expiresAt`。旧版 updater 强制要求两个文件都有时间戳，兼容这些节点的升级源可用 `9999-12-31T23:59:59Z` 表示长期有效。只有显式指定有效天数时才设置期限。
 
 示例仅展示一个包条目，实际包组必须完整：
 
@@ -1133,7 +1135,7 @@ manifest 至少包含 formatVersion、groupVersion、sourceCommit、发布时间
 }
 ```
 
-updater 使用已安装的信任公钥验证签名、摘要、平台、版本序号和有效期。HTTPS + SHA-256 不能替代发布身份认证。签名必须覆盖确定的原始字节或明确规范化表示；密钥轮换/过期元数据的恢复方案需要文档与测试。验证端需轻量，不要求节点安装容器工具或大型签名 CLI。
+updater 使用已安装的信任公钥验证签名、摘要、平台和版本序号。按通道检查时，分别校验指针和清单中明确设置的有效期。HTTPS + SHA-256 不能替代发布身份认证。签名必须覆盖确定的原始字节或明确规范化表示；密钥轮换/过期元数据的恢复方案需要文档与测试。验证端需轻量，不要求节点安装容器工具或大型签名 CLI。
 
 ## 14. 构建目标、OpenWrt 包与容器
 

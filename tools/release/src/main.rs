@@ -7,9 +7,9 @@
 //! package --package P --version V --platform PL --out DIR [--bin-dir D] [--tree D]
 //!                                                           → DIR/<P>_<V>_<platform>.tar.gz + .json (BuiltArtifact)
 //! group --group-version V --sequence N --commit C --matrix M --artifacts DIR --url-base U --site DIR
-//!       [--pages-url URL] [--baseline M] [--channel stable] [--expires-days 30] [--platforms a,b] [--notes TEXT] --key KEYFILE...
+//!       [--pages-url URL] [--baseline M] [--channel stable] [--expires-days N] [--platforms a,b] [--notes TEXT] --key KEYFILE...
 //!                                                           → DIR/releases/V/manifest.json(.sig), DIR/channels/<ch>.json(.sig)
-//! sign-pointer --site DIR --channel C --group-version V --sequence N [--expires-days 30] --key KEYFILE...
+//! sign-pointer --site DIR --channel C --group-version V --sequence N [--expires-days N] --key KEYFILE...
 //!                                                           → re-sign the channel pointer (expiry refresh, §13.4)
 //! sbom --package P --version V --targets T1,T2 [--out FILE] [--image-os DIR]
 //!                                                           → CycloneDX 1.5 JSON (stdout or FILE); runtime images need
@@ -27,6 +27,8 @@
 //!                                                           → downloads, checks and pins that Mihomo release in assets.json (D31)
 //! ```
 //!
+//! Metadata has no deadline by default. Positive `--expires-days N` opts in. Use 0 to omit even the compatibility
+//! timestamp once all old updaters on an existing feed have been replaced.
 //! `group` also takes `--oci DIR` (`*.oci.json` records applied to the packages) and `--require-oci 1` (every generic
 //! archive and every runtime image platform must be pinned to an OCI image, §15.1 step 6).
 
@@ -42,7 +44,7 @@ mod trust;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use meduza_np_protocol::group::{ChannelPointer, Compatibility, GroupManifest, GroupPackage, GROUP_FORMAT_VERSION};
+use meduza_np_protocol::group::{ChannelPointer, Compatibility, GroupManifest, GroupPackage, GROUP_FORMAT_VERSION, LEGACY_NO_EXPIRY};
 use meduza_np_protocol::manifest::{ApiRange, PackageManifest, ALL_PACKAGES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -159,6 +161,22 @@ fn now_unix() -> u64 {
         return v;
     }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn metadata_expiry(a: &Args, now: u64, previous: Option<&GroupManifest>) -> Option<String> {
+    let Some(value) = a.opt("expires-days") else {
+        // An old updater must be able to read the release that upgrades it, even if it skips several groups.
+        return previous
+            .filter(|m| m.expires_at.is_some() && m.package("meduza-np-updater").is_some())
+            .map(|_| LEGACY_NO_EXPIRY.to_owned());
+    };
+    let days: u32 = value.parse().unwrap_or_else(|_| fail("--expires-days must be a non-negative integer"));
+    if days == 0 {
+        return None;
+    }
+    let limit = meduza_np_plugin_sdk::rfc3339_to_unix(LEGACY_NO_EXPIRY).unwrap();
+    let deadline = now.checked_add(u64::from(days) * 86_400).filter(|&t| t < limit).unwrap_or_else(|| fail("--expires-days out of range"));
+    Some(meduza_np_plugin_sdk::unix_to_rfc3339(deadline))
 }
 
 fn sign_file(path: &Path, bytes: &[u8], keys: &[String]) {
@@ -351,7 +369,7 @@ fn main() {
             let gv = a.req("group-version");
             let rel = format!("releases/{gv}/manifest.json");
             let bytes = std::fs::read(site.join(&rel)).unwrap_or_else(|e| fail(format!("{rel}: {e}")));
-            let days: u64 = a.opt("expires-days").and_then(|v| v.parse().ok()).unwrap_or(30);
+            let manifest: GroupManifest = serde_json::from_slice(&bytes).unwrap_or_else(|e| fail(format!("{rel}: {e}")));
             let now = now_unix();
             let ptr = ChannelPointer {
                 format_version: GROUP_FORMAT_VERSION,
@@ -360,7 +378,7 @@ fn main() {
                 sequence: a.req("sequence").parse().unwrap_or_else(|_| fail("bad --sequence")),
                 manifest: rel,
                 manifest_sha256: meduza_np_protocol::digest::sha256_hex(&bytes),
-                expires_at: meduza_np_plugin_sdk::unix_to_rfc3339(now + days * 86_400),
+                expires_at: metadata_expiry(&a, now, Some(&manifest)),
                 published_at: meduza_np_plugin_sdk::unix_to_rfc3339(now),
             };
             let path = site.join(format!("channels/{}.json", ptr.channel));
@@ -380,6 +398,8 @@ fn group(a: &Args, repo: &Path) {
     let sequence: u64 = a.req("sequence").parse().unwrap_or_else(|_| fail("bad --sequence"));
     let matrix: BTreeMap<String, MatrixEntry> = read_json(a.req("matrix"));
     let baseline: Option<GroupManifest> = a.opt("baseline").map(read_json);
+    let now = now_unix();
+    let expires_at = metadata_expiry(a, now, baseline.as_ref());
     if let Some(b) = &baseline {
         if sequence <= b.sequence {
             fail(format!("sequence {sequence} must be greater than the baseline's {}", b.sequence));
@@ -484,8 +504,6 @@ fn group(a: &Args, repo: &Path) {
             }
         }
     }
-    let now = now_unix();
-    let days: u64 = a.opt("expires-days").and_then(|v| v.parse().ok()).unwrap_or(30);
     let api = ApiRange { min: meduza_np_protocol::PLANNER_API_VERSION, max: meduza_np_protocol::PLANNER_API_VERSION };
     let manifest = GroupManifest {
         format_version: GROUP_FORMAT_VERSION,
@@ -493,7 +511,7 @@ fn group(a: &Args, repo: &Path) {
         sequence,
         source_commit: a.req("commit").into(),
         published_at: meduza_np_plugin_sdk::unix_to_rfc3339(now),
-        expires_at: meduza_np_plugin_sdk::unix_to_rfc3339(now + days * 86_400),
+        expires_at: expires_at.clone(),
         platforms,
         compatibility: Compatibility {
             planner_api: api,
@@ -523,7 +541,7 @@ fn group(a: &Args, repo: &Path) {
         sequence,
         manifest: rel,
         manifest_sha256: meduza_np_protocol::digest::sha256_hex(&bytes),
-        expires_at: meduza_np_plugin_sdk::unix_to_rfc3339(now + days * 86_400),
+        expires_at,
         published_at: meduza_np_plugin_sdk::unix_to_rfc3339(now),
     };
     let ppath = site.join(format!("channels/{channel}.json"));

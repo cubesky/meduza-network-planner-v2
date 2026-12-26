@@ -6,8 +6,11 @@
       "type": "string"
     },
     "expiresAt": {
-      "description": "RFC 3339; updater rejects pointers past this time (freeze attack protection).",
-      "type": "string"
+      "description": "Optional RFC 3339 deadline for channel updates. Omitted for an unlimited lifetime.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "formatVersion": {
       "format": "uint32",
@@ -40,7 +43,6 @@
     "sequence",
     "manifest",
     "manifestSha256",
-    "expiresAt",
     "publishedAt"
   ],
   "title": "ChannelPointer",

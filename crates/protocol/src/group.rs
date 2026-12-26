@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::ApiRange;
 
 pub const GROUP_FORMAT_VERSION: u32 = 1;
+/// Updaters through v0.5.0 require a timestamp on both documents. Only feeds serving those clients
+/// use this value for an unlimited lifetime. New feeds omit `expiresAt`.
+pub const LEGACY_NO_EXPIRY: &str = "9999-12-31T23:59:59Z";
 /// Decimal 500 KB; all but the last chunk have exactly this size.
 pub const ARTIFACT_CHUNK_BYTES: u64 = 500_000;
 
@@ -19,8 +22,9 @@ pub struct ChannelPointer {
     /// Relative path of the group manifest, e.g. `releases/v0.2.0/manifest.json`.
     pub manifest: String,
     pub manifest_sha256: String,
-    /// RFC 3339; updater rejects pointers past this time (freeze attack protection).
-    pub expires_at: String,
+    /// Optional RFC 3339 deadline for channel updates. Omitted for an unlimited lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub published_at: String,
 }
 
@@ -32,7 +36,9 @@ pub struct GroupManifest {
     pub sequence: u64,
     pub source_commit: String,
     pub published_at: String,
-    pub expires_at: String,
+    /// Optional RFC 3339 deadline for channel updates. Omitted for an unlimited lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub platforms: Vec<String>,
     pub compatibility: Compatibility,
     pub packages: Vec<GroupPackage>,

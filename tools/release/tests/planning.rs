@@ -32,7 +32,7 @@ fn first_release_single_package_change_and_unchanged_group() {
     write(
         &baseline,
         &json!({
-            "formatVersion": 1, "groupVersion": "v1.0.0", "sequence": 1, "sourceCommit": "old", "publishedAt": "", "expiresAt": "",
+            "formatVersion": 1, "groupVersion": "v1.0.0", "sequence": 1, "sourceCommit": "old", "publishedAt": "",
             "platforms": [], "compatibility": {"plannerApi": {"min": 1, "max": 1}, "managerApi": {"min": 1, "max": 1}, "configSchema": {"min": 1, "max": 1}},
             "packages": [
                 {"name": "meduza-np-wireguard", "version": "1.0.0", "fingerprint": "wg-old", "artifacts": []},

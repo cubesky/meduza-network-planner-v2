@@ -12,7 +12,7 @@ Set `PAGES_URL` to this repository's Pages URL, for example
 | `/index.json` | Version/channel names plus release summaries and channel pointers; keeps the legacy `groups: string[]` and `channels: string[]` fields |
 | `/api/v1/index.json` | Same complete index, with `apiVersion: 1` and links to other endpoints |
 | `/api/v1/releases.json` | Release summaries ordered by publication sequence, newest first |
-| `/api/v1/channels.json` | Channel map: current group, sequence, publication/expiry times, manifest digest and signed-pointer links |
+| `/api/v1/channels.json` | Channel map with current group, sequence, publication time, optional expiry, manifest digest and signed-pointer links |
 | `/api/v1/channels/stable.json` | Full current stable release inventory, including its channel pointer; one request for versions, packages and download/image details |
 | `/api/v1/releases/<group>.json` | Full inventory for a particular group |
 | `/releases/<group>/catalog.json` | Canonical per-release inventory, also available through the versioned API above |
@@ -22,7 +22,7 @@ Set `PAGES_URL` to this repository's Pages URL, for example
 
 Release inventories include:
 
-- Source commit, release/source URLs, notes when supplied by the group, publication/expiry times, supported
+- Source commit, release/source URLs, notes when supplied by the group, publication time, optional expiry, supported
   platforms and protocol compatibility ranges.
 - Each package's actual version, fingerprint, dependencies/conflicts, changed/reused status and origin group.
   New inventories also carry package role, provided capabilities, API range and system dependencies.
@@ -32,7 +32,10 @@ Release inventories include:
 - SBOM download URLs, size and SHA-256, and upstream download-provider metadata (including Mihomo's pinned
   versions/assets). Discovering an already pinned core does not require querying its upstream GitHub release.
 
-For example, get a group's package versions and download URLs:
+Both the channel pointer and the manifest can omit `expiresAt`. Treat a missing field or the legacy value
+`9999-12-31T23:59:59Z` as no deadline. When both documents specify deadlines, the earlier one applies to the channel.
+
+The following commands get a group's package versions and download URLs.
 
 ```sh
 curl -fsSL "$PAGES_URL/api/v1/channels/stable.json" > release.json

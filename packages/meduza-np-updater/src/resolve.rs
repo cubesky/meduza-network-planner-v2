@@ -291,7 +291,7 @@ pub(crate) mod tests {
             sequence: 2,
             source_commit: "c".into(),
             published_at: "2026-10-01T00:00:00Z".into(),
-            expires_at: "2099-01-01T00:00:00Z".into(),
+            expires_at: None,
             platforms: vec!["linux/amd64".into()],
             compatibility: Compatibility { planner_api: r, manager_api: r, config_schema: r },
             packages,

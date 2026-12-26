@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use meduza_np_protocol::group::{InstalledPackage, InstalledSet, TrustStore};
+use meduza_np_protocol::group::{InstalledPackage, InstalledSet, TrustStore, LEGACY_NO_EXPIRY};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -146,8 +146,32 @@ pub struct Control {
 pub struct Available {
     pub group_version: String,
     pub sequence: u64,
-    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub signed_by: Vec<String>,
+}
+
+impl From<&VerifiedGroup> for Available {
+    fn from(g: &VerifiedGroup) -> Self {
+        // A re-signed pointer may expire before the immutable manifest.
+        let pointer = g.pointer.as_ref().and_then(|p| p.expires_at.as_ref());
+        let expires_at =
+            [pointer, g.manifest.expires_at.as_ref()].into_iter().flatten().min_by_key(|at| meduza_np_plugin_sdk::rfc3339_to_unix(at));
+        Self {
+            group_version: g.manifest.group_version.clone(),
+            sequence: g.manifest.sequence,
+            expires_at: expires_at.cloned(),
+            signed_by: g.signed_by.clone(),
+        }
+    }
+}
+
+impl Available {
+    /// Keep the legacy value in state.json so a fallback updater can still read lastSequence.
+    pub fn for_display(mut self) -> Self {
+        self.expires_at = self.expires_at.filter(|at| at != LEGACY_NO_EXPIRY);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,12 +358,7 @@ impl<'a> Engine<'a> {
                 if let Some(p) = &g.pointer {
                     st.last_sequence.insert(self.cfg.channel.clone(), p.sequence);
                 }
-                st.available = Some(Available {
-                    group_version: g.manifest.group_version.clone(),
-                    sequence: g.manifest.sequence,
-                    expires_at: g.manifest.expires_at.clone(),
-                    signed_by: g.signed_by.clone(),
-                });
+                st.available = Some(Available::from(g));
                 st.last_check_error = None;
             }
             Err(e) => st.last_check_error = Some(e.to_string()),

@@ -133,9 +133,11 @@ do not add this routing prerequisite. The manager continues to derive FRR's actu
 internal ASN, peers, external BGP and Anycast settings. The base image installs the Alpine `frr` dependency when the
 new adapter arrives; FRR still needs `SYS_ADMIN` in the planner container (fixed when creating the container).
 
-* The updater checks the channel on its own timer: 6 h by default, randomized, with backoff on failure. It verifies
-  pointer and manifest signatures, the digest binding, expiry and sequence (no rollback to older metadata). Then it
-  resolves only the installed or selected packages plus required dependencies.
+* The updater checks the channel every 6 h by default, with jitter and backoff on failure. It verifies
+  pointer and manifest signatures, the digest binding, any explicit deadlines and the sequence to prevent rollback.
+  Metadata stays valid by default even when a channel goes months without a release. Publishers can set
+  `--expires-days N` to limit how long nodes will accept the same signed metadata. Signing key expiry and revocation
+  always apply. The updater resolves only the installed or selected packages plus required dependencies.
 * Transient download errors (connection/DNS failures, TLS stream interruptions, timeouts, HTTP 408/425/429 and
   5xx) retry the individual file automatically: at most four attempts, with 2/4/8-second exponential waits plus
   up to 20% random jitter. The original timeout/size limit applies to each attempt. Metadata downloads use the
@@ -238,7 +240,7 @@ of the planner service (or the procd init script) stops them.
 | Power loss during an update | on start the updater reads its journal: before the switch ⇒ nothing changed; after ⇒ verify, else roll back |
 | Power loss during a config apply | planner finds the pending-apply journal and reconciles to the last good configuration |
 | Update keeps failing | `meduza-np update status` shows the last journal and reason; fix the cause, then `meduza-np update apply` |
-| Expired channel metadata | nodes refuse it (freeze protection); the release side re-signs the pointer (`meduza-np-release sign-pointer`) |
+| `metadata-expired` | Check the node clock and both signed files. If only the pointer expired, re-sign and publish it with `meduza-np-release sign-pointer`. If the manifest also expired (including the former 30-day default), publish a new group with a higher sequence from a new tag, then run `meduza-np update check`. Existing signed manifests are immutable. |
 | Release key rotation | releases are signed with old + new key while nodes receive the new trust store through the updater package |
 | Container re-created / base image replaced | volumes keep identity, config, installed set, journal and provider data; nothing is re-downloaded |
 | New base image (Podman) | `deploy/podman/base-image.sh plan`, then `replace`: verified digest from the signed group, store check by the new image, health check, automatic restore of the previous image; `rollback` returns to it later (base-container README) |

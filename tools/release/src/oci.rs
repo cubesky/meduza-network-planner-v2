@@ -512,7 +512,7 @@ mod tests {
             sequence: 1,
             source_commit: "c".into(),
             published_at: "x".into(),
-            expires_at: "y".into(),
+            expires_at: None,
             platforms: vec![],
             compatibility: meduza_np_protocol::group::Compatibility {
                 planner_api: meduza_np_protocol::manifest::ApiRange { min: 1, max: 1 },

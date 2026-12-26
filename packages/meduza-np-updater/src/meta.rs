@@ -1,11 +1,11 @@
 //! Update source access and signed metadata checks (§13.4): channel pointer → group manifest, both signed over
 //! their raw bytes, pointer digest binds the manifest, sequence never goes backwards (rollback protection) and
-//! expired metadata is refused (freeze protection). Sources: `https://` (http only when explicitly allowed for
+//! optional channel and manifest deadlines are enforced. Sources: `https://` (http only when explicitly allowed for
 //! tests), `file:///…` or an absolute directory (offline import).
 
 use std::path::{Path, PathBuf};
 
-use meduza_np_protocol::group::{ChannelPointer, GroupManifest, TrustStore, GROUP_FORMAT_VERSION};
+use meduza_np_protocol::group::{ChannelPointer, GroupManifest, TrustStore, GROUP_FORMAT_VERSION, LEGACY_NO_EXPIRY};
 
 use crate::sig;
 
@@ -147,8 +147,14 @@ pub struct CheckInput<'a> {
     pub tmp_dir: &'a Path,
 }
 
-fn expired(at: &str, now: u64) -> bool {
-    meduza_np_plugin_sdk::rfc3339_to_unix(at).map(|t| now >= t).unwrap_or(true)
+fn check_expiry(rel: &str, at: Option<&str>, now: u64) -> Result<(), MetaError> {
+    let Some(at) = at.filter(|&at| at != LEGACY_NO_EXPIRY) else { return Ok(()) };
+    let deadline = meduza_np_plugin_sdk::rfc3339_to_unix(at)
+        .ok_or_else(|| MetaError::new("invalid-metadata", format!("{rel}: invalid expiresAt {at:?}")))?;
+    if now >= deadline {
+        return Err(MetaError::new("metadata-expired", format!("{rel} expired at {at}")));
+    }
+    Ok(())
 }
 
 pub fn check(i: &CheckInput<'_>) -> Result<VerifiedGroup, MetaError> {
@@ -163,9 +169,7 @@ pub fn check(i: &CheckInput<'_>) -> Result<VerifiedGroup, MetaError> {
             if p.format_version != GROUP_FORMAT_VERSION || p.channel != i.channel {
                 return Err(MetaError::new("invalid-metadata", format!("{rel}: format {} / channel {:?}", p.format_version, p.channel)));
             }
-            if expired(&p.expires_at, i.now_unix) {
-                return Err(MetaError::new("metadata-expired", format!("{rel} expired at {}", p.expires_at)));
-            }
+            check_expiry(&rel, p.expires_at.as_deref(), i.now_unix)?;
             if let Some(last) = i.last_sequence {
                 if p.sequence < last {
                     return Err(MetaError::new(
@@ -200,9 +204,7 @@ pub fn check(i: &CheckInput<'_>) -> Result<VerifiedGroup, MetaError> {
             if m.group_version != p.group_version || m.sequence != p.sequence {
                 return Err(MetaError::new("invalid-metadata", "manifest version/sequence differ from the channel pointer"));
             }
-            if expired(&m.expires_at, i.now_unix) {
-                return Err(MetaError::new("metadata-expired", format!("{manifest_rel} expired at {}", m.expires_at)));
-            }
+            check_expiry(&manifest_rel, m.expires_at.as_deref(), i.now_unix)?;
         }
         // A pinned group is an explicit operator choice: expiry is reported by `status` but does not block it.
         (None, Some(v)) if m.group_version != v => {
